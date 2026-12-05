@@ -39,6 +39,7 @@ IDCODE = "IDCODE"          # marker: TAP is in its post-reset instruction
 MAX_TAPS = 32
 MAX_IR = 1024
 SLD_OVERLAY_IR = 0x00E     # USER1 on Intel FPGAs: selects the SLD hub's overlay DR
+SLD_OVERLAID_IR = 0x00C    # USER0: data register of the node the overlay selects
 
 
 class ChainError(Exception):
@@ -82,6 +83,7 @@ class ChainController:
         self.hw_ir: list[object] = []
         self.hw_overlay: list[tuple[int, int] | None] = []   # per TAP; None = unknown
         self.overlay_ir: dict[int, int] = {}                 # pos -> overlay instruction
+        self.overlaid_ir: dict[int, set[int]] = {}           # pos -> overlaid instructions
         self.defined: dict[int, tuple[int, str, int]] = {}   # idcode -> (irlen, name, features)
 
     # ------------------------------------------------------------ detection
@@ -141,6 +143,7 @@ class ChainController:
         self.hw_overlay = [None] * len(devs)
         self.overlay_ir = {i: SLD_OVERLAY_IR for i, d in enumerate(devs)
                            if d.features & DevFeat.POSSIBLE_HUB}
+        self.overlaid_ir = {i: {SLD_OVERLAID_IR} for i in self.overlay_ir}
         self.total_ir = total_ir
         log.info("chain: %s", ", ".join(
             f"{d.aji_idcode:08X}/{d.irlen}" for d in devs))
@@ -291,16 +294,51 @@ class ChainController:
             self.access_ir_multi(want)
 
     # ------------------------------------------------------------ whole chain
-    def raw_ir(self, length: int, tdi: int, read: bool, ctx: Context | None = None) -> int:
-        tdo = self.e.shift_ir(tdi, length, read, end=Tap.UPDATE_IR) or 0
+    def decode_ir(self, length: int, tdi: int) -> dict[int, int] | None:
+        """Per-TAP instructions of a whole-chain IR scan, or None if the scan
+        does not match the chain layout."""
         try:
             offs = self._ir_layout()
         except ChainError:
-            offs = None
-        if offs is not None and length == sum(d.irlen for d in self.devices):
-            self.hw_ir = [(tdi >> o) & mask(d.irlen) for o, d in zip(offs, self.devices)]
+            return None
+        if length != sum(d.irlen for d in self.devices):
+            return None
+        return {q: (tdi >> o) & mask(d.irlen)
+                for q, (o, d) in enumerate(zip(offs, self.devices))}
+
+    def _dr_split(self, length: int) -> list[int | None]:
+        """Per-TAP DR lengths of a whole-chain DR scan, given the current IRs.
+        At most one TAP (one holding its overlay instruction) may be unknown."""
+        lens = [None if self.hw_ir[q] == self.overlay_ir.get(q) else self._dr_pad(q)
+                for q in range(len(self.devices))]
+        unknown = [q for q, n in enumerate(lens) if n is None]
+        if len(unknown) == 1:
+            rest = length - sum(n for n in lens if n is not None)
+            lens[unknown[0]] = rest if rest > 0 else None
+        elif len(unknown) > 1:
+            lens = [n if q not in unknown else None for q, n in enumerate(lens)]
+        return lens
+
+    def overlay_writes(self, length: int, tdi: int) -> dict[int, tuple[int, int] | None]:
+        """Overlay values a whole-chain DR scan would write, per TAP holding its
+        overlay instruction (None = cannot tell)."""
+        out: dict[int, tuple[int, int] | None] = {}
+        off = 0
+        lens = self._dr_split(length)
+        exact = None not in lens
+        for q, n in enumerate(lens):
+            if self.overlay_ir.get(q) is not None and self.hw_ir[q] == self.overlay_ir[q]:
+                out[q] = (n, (tdi >> off) & mask(n)) if exact and n else None
+            off += n or 0
+        return out
+
+    def raw_ir(self, length: int, tdi: int, read: bool, ctx: Context | None = None) -> int:
+        tdo = self.e.shift_ir(tdi, length, read, end=Tap.UPDATE_IR) or 0
+        decoded = self.decode_ir(length, tdi)
+        if decoded is not None:
+            self.hw_ir = [decoded[q] for q in range(len(self.devices))]
             if ctx is not None:
-                ctx.ir = dict(enumerate(self.hw_ir))            # type: ignore[arg-type]
+                ctx.ir = dict(decoded)
         else:
             self.hw_ir = [None] * len(self.devices)
             if ctx is not None:
@@ -309,20 +347,10 @@ class ChainController:
 
     def raw_dr(self, length: int, tdi: int, read: bool, end: Tap,
                ctx: Context | None = None) -> int:
+        writes = self.overlay_writes(length, tdi) if self.overlay_ir else {}
         tdo = self.e.shift_dr(tdi, length, read, end=end) or 0
-        if self.overlay_ir:
-            # Split the scan per TAP: at most one TAP (one holding its overlay
-            # instruction) may have a DR length we do not know.
-            lens = [None if self.hw_ir[q] == self.overlay_ir.get(q) else self._dr_pad(q)
-                    for q in range(len(self.devices))]
-            unknown = [q for q, n in enumerate(lens) if n is None]
-            if len(unknown) == 1:
-                lens[unknown[0]] = length - sum(n for n in lens if n is not None)
-            off = 0
-            for q, n in enumerate(lens):
-                ok = n is not None and n > 0 and len(unknown) <= 1
-                self._note_overlay(q, n if ok else None, (tdi >> off) if ok else 0, end, ctx)
-                off += n or 0
+        for q, w in writes.items():
+            self._note_overlay(q, w[0] if w else None, w[1] if w else 0, end, ctx)
         return tdo
 
     def any_sequence(self, n: int, tdi: int, tms: int, read: bool) -> int:

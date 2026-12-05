@@ -284,6 +284,41 @@ Findings:
 * Quartus did not try to start its own server while ours held port 1309 (service set to
   Manual and stopped).
 
+### Claim enforcement (`ajiserver/claims.py`)
+
+Rules (claims from different connections only; opens of one client never conflict):
+
+| When | Rule | Error |
+|---|---|---|
+| OPEN_DEVICE | an exclusive claim collides with any strong (exclusive or shared) claim on the same TAP value; shared + shared is fine; weak never collides; overlay claims compare length too (0 = any) | `AJI_CHAINS_CLAIMED` + blocker info |
+| OPEN_DEVICE | an exclusive claim on the overlay IR (OVERLAY bit without SHARED) | `AJI_INVALID_PARAMETER` |
+| IR access, overlay write, overlaid DR access | allowed if the client holds a strong claim on the value; otherwise (weak, or no matching claim) refused only if another client holds an **exclusive** claim | `AJI_INSTRUCTION_CLAIMED` |
+
+How the rules were settled:
+* libaji_client refuses *unclaimed* instructions itself (`claimed_class()` returns
+  NOCLAIM) and treats strong claims as safe, so the server arbitrates between clients.
+* The first version also let *shared* claims block weak access, following aji.h ("a
+  subsequent exclusive or shared claim will override a weak claim"). On hardware that
+  refused Quartus' memory editor (weak) an overlay value System Console held *shared*. The
+  Quartus client then sent a nonsense `ACCESS_DR` (all lengths 0xFFFFFFFF, no data) and
+  aborted. So Intel's server evidently does not refuse there, and only exclusive claims
+  block weak access now.
+* That nonsense command hung the session while it held the chain lock: the server waited
+  for 512 MB of FIFO data. FIFO payloads over 128 MB are now refused before reading.
+* Whole-chain raw scans (no claims) are decoded per TAP and checked like unclaimed access.
+  OpenOCD claims bare virtual-IR values (`0x10`/`0x11`) that don't match the overlay values
+  it writes, so unmatched overlay values are not refused outright either.
+
+Hardware results with enforcement on:
+* **Interlock:** with OpenOCD attached to the Nios V, the Programmer is refused: "Application
+  OpenOCD.… on 127.0.0.1 is using the target device". The cause is OpenOCD's shared claim on
+  0x002 against the Programmer's exclusive one. Once OpenOCD exits, programming works.
+* The four-client concurrency run, SOF load, JIC verify via SFL, SignalTap, System Console
+  read and write, the memory editor, ISSP, GDB and the kill tests all behave as before.
+* After `quartus_pgm` is killed mid-load, its claims are released with its connection.
+  Until the server has finished the dead client's in-flight scan, though, a new Programmer
+  times out with `CHAIN_IN_USE` (error 36) after ~3 s (open item 4).
+
 ---
 
 ## 5. Risks and open items (in priority order)
@@ -291,23 +326,24 @@ Findings:
 1. **Newer Quartus clients:** libaji_client is v13 (Quartus 17.0). The server advertises 13
    and newer clients negotiate down, but Quartus 22.1 still sends 0xC6/0xC8 (now
    implemented) and 0x88 (not implemented); see 4a. SignalTap, System Console
-   and Quartus 25.1 work. Virtual JTAG and Nios debug are not tested yet.
+   and Quartus 25.1 work, and Nios V debug works. Virtual JTAG is not tested yet.
    `tools/aji_client.py` can also be pointed at a real jtagd for side-by-side comparison.
 2. **`flags=0` preserve semantics** (ACCESS_DR with partial write): currently zero-filled, with a warning.
    An exact implementation needs per-bit read→write round trips, or a capture-then-rewrite
    scheme. Check which Quartus tools actually use `flags=0` with partial windows.
-3. **Claims** (`AJI_CLAIM_*`) are recorded but not enforced across opens. Their overlay
-   bits *are* used, to know which IR selects the overlay register. Enforcing them means
-   exclusive/shared/weak arbitration, checked on every access for weak claims, with
-   `AJI_INSTRUCTION_CLAIMED` returned on conflicts.
+3. **Claims** are enforced (see 4a). The weak-vs-shared rule and the per-connection
+   scope are inferred from client behaviour, not from Intel's server code. If a Quartus
+   tool reports "Instruction claimed" or "in use" where Intel's server wouldn't, revisit
+   `claims.may_access` / `open_conflict`.
 4. **Large streaming DR** (bitstream programming via `AJI_PACK_STREAM`): the whole
    write buffer is collected before the scan runs. It should execute incrementally,
-   send `PROGRESS` notifications on mux 1, and stop when the client disconnects. Programming throughput is bounded by
+   send `PROGRESS` notifications on mux 1, and stop when the client disconnects. Until
+   then, a client killed during programming keeps the chain busy for the rest of its
+   bitstream (~12 s for a 5CEA9), and other clients get `CHAIN_IN_USE`. Programming throughput is bounded by
    Python + USB-Blaster v1 (~6 Mbit/s raw byte-shift, much less with read-back).
 5. **Error-batch semantics:** the skip-after-error behaviour is inferred from the client.
    Confirm it with a packet capture against a real jtagd (look at the `-vv` trace format).
-6. **CHAIN_IN_USE blocker info** (app name + IP) is not sent. The client copes,
-   but the UI shows less detail.
+6. **Blocker info** is sent with `CHAIN_IN_USE` and `CHAINS_CLAIMED`. Quartus shows it.
 7. Hot-plug and multiple cables (one `HwChain` per cable), the `JtagClock` parameter, `WATCH_DATA`
    and `ADD/REMOVE_HARDWARE` are not implemented.
 8. ANY_SEQUENCE is fully bit-banged. Long TMS=0 runs could use byte-shift.

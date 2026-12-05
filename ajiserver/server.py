@@ -12,11 +12,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from . import claims as aji_claims
 from .chain import ChainController, ChainError, Context
 from .jtag.engine import mask
 from .jtag.tap import Tap
 from .link import Link
-from .protocol import (AUTH_MD5, AUTH_NONE, CLAIM_OVERLAY_BIT, PROTOCOL_VERSION, SERVER_ALLOW_REMOTE, SIGNATURE,
+from .protocol import (AUTH_MD5, AUTH_NONE, PROTOCOL_VERSION, SERVER_ALLOW_REMOTE, SIGNATURE,
                        ChainType, Cmd, DrFlags, Err, Feature, ProtocolError, Reader,
                        RtiFlags, Writer)
 
@@ -29,6 +30,13 @@ INFINITE = 0x7FFFFFFF
 
 def nbytes(bits: int) -> int:
     return (bits + 7) // 8
+
+
+# Largest FIFO payload a single command may announce.  A full-device SOF is one
+# ~100 Mbit DR (~13 MB); anything near 4 Gbit is a broken client request (seen:
+# ACCESS_DR with length/write/read = 0xFFFFFFFF and no data).  Refuse it *before*
+# reading, or the session blocks on data that never comes while holding the lock.
+MAX_FIFO_BYTES = 128 << 20
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +176,7 @@ class Session:
         self.batch_error = 0
         self._touched: set[HwChain] = set()
         self._warned_preserve = False
+        self.err_extra = b""
         self.shapes: collections.Counter = collections.Counter()   # scan shapes, logged at exit
         self.handlers = {
             Cmd.USE_PROTOCOL_VERSION: self.h_use_protocol_version,
@@ -281,10 +290,13 @@ class Session:
                 await self.skip(code, rd)
                 continue
             w.begin_block(Err.NO_ERROR)
+            self.err_extra = b""
             err = await self.dispatch(code, rd, w)
             if err:
                 w.truncate_block()
                 w.set_code(err)
+                if self.err_extra:              # e.g. blocker info after CHAIN_IN_USE
+                    w.raw(self.err_extra)
                 self.batch_error = err
                 skipping = True
         for chain in self._touched:
@@ -308,6 +320,8 @@ class Session:
             err = await handler(rd, w)
         except ChainError as e:
             err = e.code
+            if err == Err.INSTRUCTION_CLAIMED:
+                log.info("%s refused: %s", name, e)
         except (ProtocolError, ConnectionError):
             raise
         except Exception:
@@ -316,25 +330,38 @@ class Session:
         log.debug("%s -> %s", name, Err(err).name if err in Err._value2member_map_ else err)
         return int(err)
 
+    async def fifo_read(self, index: int, n: int) -> bytes:
+        """Read a command's FIFO payload, refusing impossible sizes up front."""
+        if n < 0 or n > MAX_FIFO_BYTES:
+            log.warning("refusing command with %d-byte FIFO payload (client bug?)", n)
+            raise ChainError(Err.INVALID_PARAMETER, f"FIFO payload of {n} bytes")
+        return await self.link.fifo(index).read(n) if n else b""
+
     async def skip(self, code: int, rd: Reader) -> None:
         """Consume the FIFO data of a command we are not going to execute."""
-        f0, f1 = self.link.fifo(0), self.link.fifo(1)
+        try:
+            await self._skip(code, rd)
+        except ChainError:
+            pass                    # impossible size: the client cannot have sent it
+
+    async def _skip(self, code: int, rd: Reader) -> None:
+        f0, f1 = 0, 1
         if code == Cmd.ACCESS_IR_FIFO:
             rd.int(); rd.int(); n = rd.int()
-            await f0.read(nbytes(n))
+            await self.fifo_read(f0, nbytes(n))
         elif code == Cmd.ACCESS_DR:
             vals = [rd.int() for _ in range(7)]
             batch = rd.int() if rd.remaining() >= 4 else 1
             if vals[4]:
-                await f0.read(nbytes(vals[4]) * batch)
+                await self.fifo_read(f0, nbytes(vals[4]) * batch)
         elif code == Cmd.ACCESS_DR_MULTIPLE:
             for it in self._read_dr_multiple(rd)[1]:
                 if it[3]:
-                    await f0.read(nbytes(it[3]))
+                    await self.fifo_read(f0, nbytes(it[3]))
         elif code == Cmd.ANY_SEQUENCE:
             rd.int(); n = rd.int()
-            await f0.read(nbytes(n))
-            await f1.read(nbytes(n))
+            await self.fifo_read(f0, nbytes(n))
+            await self.fifo_read(f1, nbytes(n))
 
     async def cleanup(self) -> None:
         if self.shapes:
@@ -444,9 +471,40 @@ class Session:
         return Err.NO_ERROR
 
     # ------------------------------------------------------------ chain-level commands
+    # ------------------------------------------------------------ blocker info
+    @staticmethod
+    def _who(owner: object) -> tuple[str, tuple | None]:
+        if isinstance(owner, OpenHandle):
+            return owner.app, owner.session.link.peer
+        if isinstance(owner, Session):
+            return "JTAG chain lock", owner.link.peer
+        return "", None
+
+    def _set_blockers(self, blockers: list[tuple[str, tuple | None]]) -> None:
+        """Append AJI blocker info (read_blocker_info in libaji_client) to the
+        error reply: int n, n x (string app, int ip_ver<<16 | addr_len, addr)."""
+        extra = Writer()
+        extra.int(len(blockers))
+        for app, peer in blockers:
+            extra.string(app[:255])
+            try:
+                ip = ipaddress.ip_address(peer[0]) if peer else None
+            except ValueError:
+                ip = None
+            addr = ip.packed if ip else b""
+            extra.int(((ip.version if ip else 0) << 16) | len(addr))
+            extra.raw(addr)
+        self.err_extra = extra.getvalue()
+
+    async def _acquire(self, chain: HwChain, who: object, timeout: int) -> int:
+        err = await chain.acquire(who, timeout)
+        if err == Err.CHAIN_IN_USE:
+            self._set_blockers([self._who(chain.owner)])
+        return err
+
     async def h_lock_chain(self, rd: Reader, w: Writer) -> int:
         chain = self.chain(rd.int())
-        return await chain.acquire(self, rd.int())
+        return await self._acquire(chain, self, rd.int())
 
     async def h_unlock_chain(self, rd: Reader, w: Writer) -> int:
         return await self.chain(rd.int()).release(self)
@@ -521,13 +579,24 @@ class Session:
             return Err.BAD_TAP_POSITION
         if chain.ctrl.devices[pos].irlen < 2:
             return Err.DEVICE_NOT_CONFIGURED
-        # TODO: enforce claim conflicts between opens (AJI_INSTRUCTION_CLAIMED /
-        # AJI_CHAINS_CLAIMED).  For now every open is granted.
+        if not aji_claims.validate(claims):
+            return Err.INVALID_PARAMETER
+        others = [(o, c) for o in self.state.opens.values()
+                  if o.chain is chain and o.position == pos and o.session is not self
+                  for c in o.claims]
+        hit = aji_claims.open_conflict(claims, [c for _, c in others])
+        if hit is not None:
+            owner = next(o for o, c in others if c == hit)
+            log.info("OPEN_DEVICE tap %d by '%s' refused: claim (0x%X, %d, 0x%X) held by '%s'",
+                     pos, app, hit[0], hit[1], hit[2], owner.app)
+            self._set_blockers([self._who(owner)])
+            return Err.CHAINS_CLAIMED
         op = OpenHandle(self.state.new_open_id(), self, chain, pos, app, claims)
         self.state.opens[op.id] = op
-        for ctype, _, value in claims:
-            if ctype & 0x2FF == CLAIM_OVERLAY_BIT:          # IR resource with OVERLAY bit
-                chain.ctrl.overlay_ir[pos] = value & 0xFFFFFFFF
+        for value in aji_claims.overlay_irs(claims):
+            chain.ctrl.overlay_ir[pos] = value & 0xFFFFFFFF
+        chain.ctrl.overlaid_ir.setdefault(pos, set()).update(
+            v & 0xFFFFFFFF for v in aji_claims.overlaid_irs(claims))
         log.info("OPEN_DEVICE tap %d by '%s' -> 0x%X, claims %s", pos, app, op.id,
                  [(hex(t), ln, hex(v)) for t, ln, v in claims])
         w.int(op.id)
@@ -554,7 +623,7 @@ class Session:
 
     async def h_lock_device(self, rd: Reader, w: Writer) -> int:
         op = self.open(rd.int(), need_lock=False)
-        return await op.chain.acquire(op, rd.int())
+        return await self._acquire(op.chain, op, rd.int())
 
     async def h_unlock_device(self, rd: Reader, w: Writer) -> int:
         op = self.open(rd.int(), need_lock=False)
@@ -575,9 +644,45 @@ class Session:
         if op.position is None:
             return Err.INVALID_PARAMETER
         log.debug("ACCESS_IR tap %d <- 0x%03X", op.position, instr)
+        self._check_ir(self._claim_view(op.chain), op.chain.ctrl, op.position, instr)
         cap = await op.chain.run(op.chain.ctrl.access_ir, op.position, instr, op.tap_ctx())
         w.int(cap)
         return Err.NO_ERROR
+
+    # ------------------------------------------------------------ claim checks
+    def _claim_view(self, chain: HwChain) -> dict[int, tuple[list, list]]:
+        """Snapshot per TAP: (claims held by this client, claims held by others)."""
+        view: dict[int, tuple[list, list]] = {}
+        for o in self.state.opens.values():
+            if o.chain is chain and o.position is not None and o.claims:
+                own, others = view.setdefault(o.position, ([], []))
+                (own if o.session is self else others).extend(o.claims)
+        return view
+
+    @staticmethod
+    def _check(view: dict, pos: int, res: int, value: int, length: int | None = None) -> None:
+        own, others = view.get(pos, ((), ()))
+        if not aji_claims.may_access(own, others, res, value, length):
+            kind = "IR" if res == aji_claims.RES_IR else f"overlay[{length}]"
+            raise ChainError(Err.INSTRUCTION_CLAIMED,
+                             f"tap {pos} {kind} 0x{value:X} claimed by another client")
+
+    def _check_ir(self, view: dict, ctrl: ChainController, pos: int, instr: int) -> None:
+        if instr != mask(ctrl.devices[pos].irlen):          # BYPASS is always available
+            self._check(view, pos, aji_claims.RES_IR, instr)
+
+    @classmethod
+    def _check_dr(cls, view: dict, ctrl: ChainController, pos: int, ir: object,
+                  length: int, tdi: int, ctx: Context) -> None:
+        """A DR scan through TAP pos: writing the overlay register, or using a
+        register whose meaning depends on the overlay value this open selected."""
+        if not isinstance(ir, int):
+            return
+        if ir == ctrl.overlay_ir.get(pos):
+            cls._check(view, pos, aji_claims.RES_OVERLAY, tdi & mask(length), length)
+        elif ir in ctrl.overlaid_ir.get(pos, ()) and pos in ctx.overlay:
+            olen, oval = ctx.overlay[pos]
+            cls._check(view, pos, aji_claims.RES_OVERLAY, oval, olen)
 
     def _multi_opens(self, ids: list[int]) -> list[OpenHandle]:
         """Opens for a *_MULTIPLE command: same chain, per-TAP, chain locked by
@@ -604,6 +709,9 @@ class Session:
         if len(instrs) != n:
             return Err.INVALID_PARAMETER
         log.debug("ACCESS_IR_MULTIPLE %s", {p: hex(i) for p, i in instrs.items()})
+        view = self._claim_view(ops[0].chain)
+        for p, i in instrs.items():
+            self._check_ir(view, ops[0].chain.ctrl, p, i)
         ctxs = {op.position: op.ctx for op in ops}
         cap = await ops[0].chain.run(ops[0].chain.ctrl.access_ir_multi, instrs, ctxs)
         for op in ops:
@@ -618,8 +726,7 @@ class Session:
 
     async def h_access_dr_multiple(self, rd: Reader, w: Writer) -> int:
         flags, items = self._read_dr_multiple(rd)
-        f0 = self.link.fifo(0)
-        wdata = [await f0.read(nbytes(it[3])) if it[3] else b"" for it in items]
+        wdata = [await self.fifo_read(0, nbytes(it[3])) if it[3] else b"" for it in items]
         if not items:
             return Err.INVALID_PARAMETER
         for _, length, woff, wlen, roff, rlen in items:
@@ -633,6 +740,9 @@ class Session:
         read = any(it[5] for it in items)
         ctrl = ops[0].chain.ctrl
         ctxs = {op.position: op.ctx for op in ops}
+        view = self._claim_view(ops[0].chain)
+        for op, (p, ir, length, tdi) in zip(ops, scan):
+            self._check_dr(view, ctrl, p, ir, length, tdi, op.ctx)
         tdos = await ops[0].chain.run(ctrl.access_dr_multi, scan, read, end, ctxs)
         out = bytearray()
         for it, tdo in zip(items, tdos):
@@ -646,14 +756,19 @@ class Session:
 
     async def h_access_ir_fifo(self, rd: Reader, w: Writer) -> int:
         open_id, flags, length = rd.int(), rd.int(), rd.int()
-        data = await self.link.fifo(0).read(nbytes(length))
+        data = await self.fifo_read(0, nbytes(length))
         op = self.open(open_id)
         if op.position is not None or length < 2:
             return Err.INVALID_PARAMETER
         read = bool(flags & 1)
         self.shapes[("IR_FIFO", flags, length, hex(int.from_bytes(data, "little")))] += 1
-        tdo = await op.chain.run(op.chain.ctrl.raw_ir, length,
-                                 int.from_bytes(data, "little"), read, op.ctx)
+        ctrl, tdi = op.chain.ctrl, int.from_bytes(data, "little")
+        decoded = ctrl.decode_ir(length, tdi)
+        if decoded:
+            view = self._claim_view(op.chain)
+            for q, instr in decoded.items():
+                self._check_ir(view, ctrl, q, instr)
+        tdo = await op.chain.run(ctrl.raw_ir, length, tdi, read, op.ctx)
         if read:
             self.link.send_fifo(0, tdo.to_bytes(nbytes(length), "little"))
         return Err.NO_ERROR
@@ -662,7 +777,7 @@ class Session:
         open_id, length, flags, woff, wlen, roff, rlen = (rd.int() for _ in range(7))
         batch = rd.int() if rd.remaining() >= 4 else 1
         wb, rb = nbytes(wlen), nbytes(rlen)
-        data = await self.link.fifo(0).read(wb * batch) if wlen else b""
+        data = await self.fifo_read(0, wb * batch) if wlen else b""
         op = self.open(open_id)
         if length == 0 or batch == 0 or woff + wlen > length or roff + rlen > length:
             return Err.INVALID_PARAMETER
@@ -673,6 +788,7 @@ class Session:
             self._warned_preserve = True
         end = Tap.PAUSE_DR if flags & DrFlags.END_PAUSE_DR else Tap.UPDATE_DR
         ctrl, pos, ir = op.chain.ctrl, op.position, op.last_ir
+        view = self._claim_view(op.chain)
         self.shapes[("DR", "chain" if pos is None else pos, length, hex(flags),
                      woff, wlen, roff, rlen, batch)] += 1
 
@@ -681,8 +797,15 @@ class Session:
             for i in range(batch):
                 tdi = (int.from_bytes(data[i * wb:(i + 1) * wb], "little") & mask(wlen)) << woff
                 if pos is None:
+                    for q, wr in ctrl.overlay_writes(length, tdi).items():
+                        if wr is not None:
+                            self._check(view, q, aji_claims.RES_OVERLAY, wr[1], wr[0])
+                    for q, qir in enumerate(ctrl.hw_ir):
+                        if qir in ctrl.overlaid_ir.get(q, ()):
+                            self._check_dr(view, ctrl, q, qir, 0, 0, op.ctx)
                     tdo = ctrl.raw_dr(length, tdi, rlen > 0, end, op.ctx)
                 else:
+                    self._check_dr(view, ctrl, pos, ir, length, tdi, op.ctx)
                     tdo = ctrl.access_dr(pos, ir, length, tdi, rlen > 0, end, op.tap_ctx())
                 if rlen:
                     out += ((tdo >> roff) & mask(rlen)).to_bytes(rb, "little")
@@ -697,8 +820,8 @@ class Session:
 
     async def h_any_sequence(self, rd: Reader, w: Writer) -> int:
         open_id, n, want_tdo = rd.int(), rd.int(), rd.int()
-        tdi = await self.link.fifo(0).read(nbytes(n))
-        tms = await self.link.fifo(1).read(nbytes(n))
+        tdi = await self.fifo_read(0, nbytes(n))
+        tms = await self.fifo_read(1, nbytes(n))
         op = self.open(open_id)
         tdo = await op.chain.run(op.chain.ctrl.any_sequence, n, int.from_bytes(tdi, "little"),
                                  int.from_bytes(tms, "little"), bool(want_tdo))

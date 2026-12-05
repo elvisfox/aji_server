@@ -262,6 +262,155 @@ def test_overlay_restored_between_clients():
         st.stop()
 
 
+def test_claim_rules_unit():
+    from ajiserver import claims as C
+    excl, shared, weak_all = (0x0000, 0, 0x2), (0x0100, 0, 0x2), (0x0800, 0, 0xFFFFFFFFFFFFFFFF)
+    # open time: exclusive vs any strong collides, shared+shared and weak never do
+    assert C.open_conflict([excl], [shared]) == shared
+    assert C.open_conflict([shared], [excl]) == excl
+    assert C.open_conflict([shared], [shared]) is None
+    assert C.open_conflict([weak_all], [excl]) is None
+    assert C.open_conflict([excl], [weak_all]) is None
+    assert C.open_conflict([(0x0001, 16, 0xA008)], [(0x0101, 32, 0xA008)]) is None  # lengths differ
+    assert not C.validate([(0x0200, 0, 0xE)]) and C.validate([(0x0300, 0, 0xE)])
+    # access time
+    IR = C.RES_IR
+    assert C.may_access([excl], [shared], IR, 2)                 # own strong claim
+    assert C.may_access([weak_all], [shared], IR, 2)             # shared invites weak users
+    assert not C.may_access([weak_all], [excl], IR, 2)           # exclusive blocks weak
+    assert C.may_access([weak_all], [excl], IR, 3)               # other value is free
+    assert C.may_access([], [shared], IR, 2)                     # unclaimed: shared is OK
+    assert not C.may_access([], [excl], IR, 2)                   # unclaimed: exclusive blocks
+    ov = (0x0001, 16, 0x5008)                                    # exclusive overlay value
+    assert not C.may_access([(0x0801, 0, 0xFFFFFFFFFFFFFFFF)], [ov], C.RES_OVERLAY, 0x5008, 16)
+    assert C.may_access([(0x0801, 0, 0xFFFFFFFFFFFFFFFF)], [ov], C.RES_OVERLAY, 0x5008, 12)
+    assert C.may_access([(0x0801, 0, 0xFFFFFFFFFFFFFFFF)], [(0x0101, 16, 0x5001)],
+                        C.RES_OVERLAY, 0x5001, 16)                # shared overlay: OK
+
+
+def test_claims_between_clients():
+    """Open-time (CHAINS_CLAIMED) and access-time (INSTRUCTION_CLAIMED) arbitration
+    between connections, incl. Programmer-vs-debugger, weak claims, overlays and
+    whole-chain raw access."""
+    st = ServerThread()
+    user0, user1 = 0x00C, 0x00E
+    st.sim.devices[0].hub_nodes = {}
+    st.sim.devices[0].regs[user1] = [32, 0]
+    WEAK_ALL = 0xFFFFFFFFFFFFFFFF
+    hub = [(0x0300, 0, user1), (0x0500, 0, user0)]
+    try:
+        clients = [AjiClient("127.0.0.1", st.port) for _ in range(4)]
+        a, b, c, d = clients
+        a.lock_chain(1); a.read_chain(1, scan=True); a.unlock_chain(1)
+
+        def opn(cli, claims):
+            cli.lock_chain(1)
+            try:
+                return cli.open_device(1, 0, claims)
+            finally:
+                cli.unlock_chain(1)
+
+        def expect(code, fn, *args):
+            try:
+                fn(*args)
+            except AjiError as e:
+                assert e.code == code, (e, code)
+                return
+            raise AssertionError(f"expected {Err(code).name}")
+
+        def lock(cli, o):
+            cli.transact([(Cmd.LOCK_DEVICE, [("i", o), ("i", 1000)])])
+
+        def unlock(cli, o):
+            cli.transact([(Cmd.UNLOCK_DEVICE, [("i", o)])])
+
+        # --- Programmer (exclusive config IR) vs debugger (shared) ---------------
+        prog = opn(a, [(0x0000, 0, 0x002), (0x0000, 0, 0x006)])
+        expect(Err.CHAINS_CLAIMED, opn, b, [(0x0100, 0, 0x002)] + hub)
+        prog2 = opn(a, [(0x0000, 0, 0x002)])          # same client: no conflict
+        weak = opn(b, [(0x0800, 0, WEAK_ALL)] + hub)  # weak never collides at open
+        a.close_device(prog)
+        a.close_device(prog2)
+        prog_keep = opn(a, [(0x0000, 0, 0x002)])      # still blocks the debugger
+        # refusal carries blocker info: n, (app name, ip_ver<<16 | len, address)
+        b.lock_chain(1)
+        rs = b.transact([(Cmd.OPEN_DEVICE, [("i", 1), ("i", 0), ("i", 1), ("i", 0x0100),
+                                            ("i", 0), ("l", 0x002), ("s", "dbg")])], check=False)
+        b.unlock_chain(1)
+        blk = rs[0]
+        assert blk.int() == 1 and blk.string() == "aji_client"
+        assert blk.int() == (4 << 16) | 4 and blk.raw(4) == bytes([127, 0, 0, 1])
+        a.close_device(prog_keep)
+        dbg = opn(b, [(0x0100, 0, 0x002)] + hub)       # now the debugger gets in
+        expect(Err.CHAINS_CLAIMED, opn, a, [(0x0000, 0, 0x002)])   # and blocks Programmer
+        expect(Err.INVALID_PARAMETER, opn, c, [(0x0200, 0, user1)])  # exclusive overlay IR
+
+        # --- IR access: weak/unclaimed are blocked only by exclusive claims -------
+        sh5 = opn(c, [(0x0100, 0, 0x005), (0x0000, 0, 0x009)])
+        lock(b, weak)
+        b.access_ir(weak, 0x005)                                    # weak vs shared: OK
+        expect(Err.INSTRUCTION_CLAIMED, b.access_ir, weak, 0x009)   # weak vs exclusive
+        b.access_ir(weak, 0x007)                                    # unclaimed by others
+        unlock(b, weak)
+        d.lock_chain(1)
+        whole = d.transact([(Cmd.OPEN_ENTIRE_CHAIN, [("i", 1), ("i", 0), ("s", "raw")])])[0].int()
+        d.unlock_chain(1)
+        lock(d, whole)
+
+        def raw_ir(instr):        # FPGA bits 0..9, HPS (irlen 4) in BYPASS
+            d.transact([(Cmd.ACCESS_IR_FIFO, [("i", whole), ("i", 0), ("i", 14)])],
+                       fifo0=(instr | (0xF << 10)).to_bytes(2, "little"))
+        raw_ir(0x005)                                               # shared: allowed
+        expect(Err.INSTRUCTION_CLAIMED, raw_ir, 0x009)              # exclusive: refused
+        unlock(d, whole)
+
+        # --- overlay values --------------------------------------------------------
+        own_node = opn(c, [(0x0001, 32, 5)] + hub)                  # exclusive node 5
+        lock(b, weak)
+        b.access_ir(weak, user1)
+        expect(Err.INSTRUCTION_CLAIMED, b.access_dr, weak, 32, 5, False)
+        b.access_dr(weak, 32, 7, False)                             # node 7 is free
+        b.access_ir(weak, user0)
+        b.access_dr(weak, 32, 0x77, False)
+        unlock(b, weak)
+        opn(d, [(0x0001, 32, 7)] + hub)                             # now someone claims 7
+        lock(b, weak)
+        expect(Err.INSTRUCTION_CLAIMED, b.access_dr, weak, 32, 0x78, False)  # overlaid
+        unlock(b, weak)
+        lock(c, own_node)                                           # owner uses node 5
+        c.access_ir(own_node, user1); c.access_dr(own_node, 32, 5, False)
+        c.access_ir(own_node, user0); c.access_dr(own_node, 32, 0x55, False)
+        unlock(c, own_node)
+        assert st.sim.devices[0].hub_nodes[5][1] == 0x55
+        assert st.sim.devices[0].hub_nodes[7][1] == 0x77
+        del dbg, sh5
+        for cli in clients:
+            cli.s.close()
+    finally:
+        st.stop()
+
+
+def test_impossible_fifo_length_does_not_hang():
+    """Seen from quartus_stp after a refused overlay write: ACCESS_DR with
+    length/write/read = 0xFFFFFFFF and no FIFO data.  Must fail at once and
+    leave the session usable (it holds the chain lock)."""
+    st = ServerThread()
+    try:
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+        c.lock_chain(1)
+        c.read_chain(1, scan=True)
+        oid = c.open_device(1, 0, [(0, 0, 0x006)])
+        c.unlock_lock(1, oid)
+        bad = (Cmd.ACCESS_DR, [("i", oid), ("i", 0xFFFFFFFF), ("i", 0), ("i", 0),
+                               ("i", 0xFFFFFFFF), ("i", 0), ("i", 0xFFFFFFFF), ("i", 1)])
+        c.transact([bad], check=False)                  # error reply, not a hang (5 s timeout)
+        assert c.access_ir(oid, 0x006) == 0b01           # still in sync
+        assert c.access_dr(oid, 32, None, True) == FPGA
+        c.s.close()
+    finally:
+        st.stop()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
