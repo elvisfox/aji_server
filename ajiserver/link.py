@@ -45,6 +45,7 @@ class Link:
         self.w = writer
         self.commands: asyncio.Queue[bytes | None] = asyncio.Queue()
         self.fifos = [ByteStream() for _ in range(12)]     # mux 4..15
+        self._out = bytearray()          # packets queued until drain()
         self.peer = writer.get_extra_info("peername")
 
     # ---------------------------------------------------------------- receive
@@ -77,9 +78,13 @@ class Link:
 
     # ---------------------------------------------------------------- send
     def _send(self, mux: int, data: bytes) -> None:
+        # Queued and written in one call by drain(): a reply made of several
+        # small writes (FIFO data, then the response) stalled ~50 ms per
+        # round trip over a real network (delayed ACK / Nagle interplay),
+        # which made e.g. a GDB memory dump over Wi-Fi ~10x slower.
         if log.isEnabledFor(5):
             log.log(5, "TX mux%d %s", mux, data.hex())
-        self.w.write(packet_header(mux, len(data)) + data)
+        self._out += packet_header(mux, len(data)) + data
 
     def send_command_packet(self, data: bytes) -> None:
         if len(data) > MAX_PACKET:
@@ -97,8 +102,15 @@ class Link:
         for off in range(0, len(data), MAX_PACKET):
             self._send(mux, data[off:off + MAX_PACKET])
 
+    def flush(self) -> None:
+        if self._out:
+            self.w.write(bytes(self._out))
+            self._out.clear()
+
     async def drain(self) -> None:
+        self.flush()
         await self.w.drain()
 
     def close(self) -> None:
+        self.flush()
         self.w.close()

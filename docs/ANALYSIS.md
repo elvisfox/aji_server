@@ -319,6 +319,45 @@ Hardware results with enforcement on:
   Until the server has finished the dead client's in-flight scan, though, a new Programmer
   times out with `CHAIN_IN_USE` (error 36) after ~3 s (open item 4).
 
+### Server on macOS, Quartus on Windows over the LAN (2026-12-05)
+
+The Blaster was moved to a Mac (Python 3.14, pyusb + Homebrew libusb, no driver changes).
+The server ran there on `0.0.0.0:1309` with a password, and Quartus 25.1 on the PC
+registered it with `jtagconfig --addserver <mac-ip> <pw>`. The network round trip was ~5 ms
+(Wi-Fi). Intel's own JTAG server kept running on the PC, which doesn't matter.
+
+| Test | Result |
+|---|---|
+| `tools/hwtest.py` on macOS | Same as Windows: clean at budgets 63/192/256, ~0.8 Mbit/s |
+| `jtagconfig -n`, SOF load, JIC verify via SFL | OK (SOF 25 s, JIC verify 66 s) |
+| SignalTap capture, System Console read/write | OK; capture decoded correctly |
+| Memory editor + ISSP | OK; a full 4096×64 read takes 6.5 s (latency-bound, see below) |
+| OpenOCD + GDB (breakpoint, step, 64 KB dump, detach) | OK, 171 s for the whole session |
+| Four clients at once; Programmer interlock | OK (231 s); refused while OpenOCD is attached, OK after |
+
+Two bugs, invisible on localhost, showed up over the network. Both are fixed:
+* **Replies written in pieces stalled ~55 ms.** A reply with scan data went out as two
+  socket writes (FIFO packet, then response packet). About 30% of round trips then took
+  ~55 ms instead of ~5 ms (delayed ACK / Nagle interplay between the two segments; the
+  server already had TCP_NODELAY). The link now queues a reply's packets and writes them in
+  one call. A short OpenOCD sequence went from 20 s to 5 s, and the concurrency run from
+  530 s to 231 s.
+* **Restore was per open, but clients spread one operation over several opens.** OpenOCD
+  selects the hub node through a short-lived `AJI_HUB` open and scans through its own
+  open. When another client switched nodes between the two, OpenOCD read garbage
+  ("0 triggers", failed breakpoints). The restore context now belongs to the client
+  (connection) and is shared by all its opens. Covered by
+  `test_overlay_restored_across_opens_of_one_client`.
+
+Performance over a network is bounded by round trips: AJI clients wait for each reply, so
+a memory-editor read or a GDB memory dump costs ~1 round trip per few words. Wired
+Ethernet (sub-millisecond round trips) should bring it close to local speed.
+
+OpenOCD logs "Hart 0 unexpectedly reset!" during long debug sessions over the network,
+even with no other client attached. This is most likely the bringup design resetting a
+CPU that has been halted for a long time (e.g. a watchdog); halts last much longer over
+Wi-Fi. Unverified, and debugging still works.
+
 ---
 
 ## 5. Risks and open items (in priority order)

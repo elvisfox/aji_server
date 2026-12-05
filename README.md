@@ -5,7 +5,8 @@ Clients built on `intel/libaji_client`, and Quartus itself, connect to it over T
 (port 1309 by default).
 
 **Status: early, but working on real hardware.** Tested with Quartus 22.1std and 25.1std,
-a USB-Blaster clone and a Cyclone V (5CEFA9). The following work:
+a USB-Blaster clone and a Cyclone V (5CEFA9), with the server on Windows and on macOS
+(Quartus connecting over the network). The following work:
 - `jtagconfig -n`, including the SLD hub nodes;
 - SOF loading;
 - JIC programming and verification through Quartus' Serial Flash Loader;

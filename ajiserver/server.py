@@ -51,7 +51,10 @@ class OpenHandle:
     position: int | None                  # None = OPEN_ENTIRE_CHAIN
     app: str
     claims: list[tuple[int, int, int]] = field(default_factory=list)
-    ctx: Context = field(default_factory=Context)   # IR / overlay values to restore on lock
+    # IR / overlay values to restore on lock.  Shared by all opens of one client on
+    # a chain: clients select a node through one open and scan through another
+    # (OpenOCD), so what must survive is the hardware as *this client* left it.
+    ctx: Context = field(default_factory=Context)
 
     @property
     def last_ir(self) -> int | None:
@@ -177,6 +180,7 @@ class Session:
         self._touched: set[HwChain] = set()
         self._warned_preserve = False
         self.err_extra = b""
+        self.contexts: dict[HwChain, Context] = {}     # per chain, shared by our opens
         self.shapes: collections.Counter = collections.Counter()   # scan shapes, logged at exit
         self.handlers = {
             Cmd.USE_PROTOCOL_VERSION: self.h_use_protocol_version,
@@ -591,7 +595,8 @@ class Session:
                      pos, app, hit[0], hit[1], hit[2], owner.app)
             self._set_blockers([self._who(owner)])
             return Err.CHAINS_CLAIMED
-        op = OpenHandle(self.state.new_open_id(), self, chain, pos, app, claims)
+        op = OpenHandle(self.state.new_open_id(), self, chain, pos, app, claims,
+                        ctx=self.contexts.setdefault(chain, Context()))
         self.state.opens[op.id] = op
         for value in aji_claims.overlay_irs(claims):
             chain.ctrl.overlay_ir[pos] = value & 0xFFFFFFFF
@@ -610,7 +615,8 @@ class Session:
             return Err.UNIMPLEMENTED
         if not chain.held_by(self):
             return Err.NOT_LOCKED
-        op = OpenHandle(self.state.new_open_id(), self, chain, None, app)
+        op = OpenHandle(self.state.new_open_id(), self, chain, None, app,
+                        ctx=self.contexts.setdefault(chain, Context()))
         self.state.opens[op.id] = op
         w.int(op.id)
         return Err.NO_ERROR

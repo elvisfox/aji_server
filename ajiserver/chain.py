@@ -17,8 +17,9 @@ DR, whose value picks the debug node (and its virtual IR) that USER0 scans talk
 to.  AJI promises that after a lock "the values in the instruction and overlay
 registers will be preserved from the last call to unlock", so several clients
 (SignalTap, System Console, OpenOCD, ...) can interleave.  Each open therefore
-has a Context recording the IR and overlay values *it* last wrote; hw_overlay[]
-tracks what the hardware holds, and restore() puts a context back on lock.
+client (connection) has a Context recording the IR and overlay values it last
+wrote through any of its opens; hw_overlay[] tracks what the hardware holds, and
+restore() puts a context back on lock.
 Whole-chain (raw) scans are decoded per TAP so they are tracked too.
 
 Everything here is synchronous and must run on the chain's worker thread.

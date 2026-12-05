@@ -262,6 +262,55 @@ def test_overlay_restored_between_clients():
         st.stop()
 
 
+def test_overlay_restored_across_opens_of_one_client():
+    """OpenOCD's pattern: select the node with one (short-lived) open, then
+    scan USER0 through a *different* open of the same connection.  Another
+    client switching nodes in between must not redirect those scans: restore
+    what this *client* left, not just what that particular open wrote."""
+    st = ServerThread()
+    user0, user1 = 0x00C, 0x00E
+    st.sim.devices[0].hub_nodes = {}
+    st.sim.devices[0].regs[user1] = [32, 0]
+    hub = [(0x0300, 0, user1), (0x0500, 0, user0)]
+    try:
+        a = AjiClient("127.0.0.1", st.port)
+        b = AjiClient("127.0.0.1", st.port)
+
+        def opn(cli):
+            cli.lock_chain(1)
+            try:
+                cli.read_chain(1, scan=True)
+                return cli.open_device(1, 0, hub)
+            finally:
+                cli.unlock_chain(1)
+
+        def lock(cli, o):
+            cli.transact([(Cmd.LOCK_DEVICE, [("i", o), ("i", 1000)])])
+
+        def unlock(cli, o):
+            cli.transact([(Cmd.UNLOCK_DEVICE, [("i", o)])])
+
+        sel, data = opn(a), opn(a)                  # client A: selector + data opens
+        ob = opn(b)
+        lock(a, sel)                                # A selects node 1 via 'sel'
+        a.access_ir(sel, user1); a.access_dr(sel, 32, 1, False); a.access_ir(sel, user0)
+        unlock(a, sel)
+        a.close_device(sel)
+        lock(a, data); a.access_dr(data, 32, 0xA1, False); unlock(a, data)
+        lock(b, ob)                                 # client B switches to node 2
+        b.access_ir(ob, user1); b.access_dr(ob, 32, 2, False); b.access_ir(ob, user0)
+        b.access_dr(ob, 32, 0xB2, False)
+        unlock(b, ob)
+        lock(a, data)                               # A's data open: still node 1
+        assert a.access_dr(data, 32, 0x11, True) == 0xA1
+        unlock(a, data)
+        assert st.sim.devices[0].hub_nodes[1][1] == 0x11
+        assert st.sim.devices[0].hub_nodes[2][1] == 0xB2
+        a.s.close(); b.s.close()
+    finally:
+        st.stop()
+
+
 def test_claim_rules_unit():
     from ajiserver import claims as C
     excl, shared, weak_all = (0x0000, 0, 0x2), (0x0100, 0, 0x2), (0x0800, 0, 0xFFFFFFFFFFFFFFFF)
