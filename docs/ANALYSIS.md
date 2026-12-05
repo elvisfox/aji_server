@@ -1,0 +1,253 @@
+# AJI server for USB-Blaster: protocol analysis and glue design
+
+Sources analysed (cloned under `ref/`):
+
+* `ref/libaji_client`: intel/libaji_client, the open-source client side of
+  Quartus' JTAG Server protocol. Intel no longer maintains it; it implements protocol v13.
+* `ref/openocd/src/jtag/drivers/usb_blaster/`: OpenOCD's USB-Blaster driver.
+
+```
+ Quartus / jtagconfig / libaji_client
+        │  TCP :1309  (AJI "JTAG Server" protocol v13)
+        ▼
+ ajiserver.link      packet framing, mux demux (cmd / notify / FIFO streams)
+ ajiserver.server    sessions, locks, opens, command handlers   ◄── glue
+ ajiserver.chain     per-TAP ops → whole-chain scans (BYPASS padding, IR restore)
+ ajiserver.jtag      TAP state machine + engine (cable-agnostic)
+ ajiserver.cable     USB-Blaster byte encoder → FT245 over pyusb
+                     (or simulated Blaster + virtual JTAG chain for tests)
+```
+
+---
+
+## 1. AJI wire protocol (from libaji_client)
+
+### 1.1 Transport: `jtag_tcplink.cpp`
+
+* TCP, port **1309** (`JTAG_PORT`). A remote server can be named as `host:port`.
+* The stream consists of **packets**: a 2-byte big-endian header `(mux << 12) | (len-1)`, then 1–4096 payload bytes.
+
+| mux | direction | use |
+|-----|-----------|-----|
+| 0 | both | commands → one response packet (≤ 4096 B, client buffer is 4096) |
+| 1 | srv→cli | notifications: `PROGRESS` (bits consumed), `OUTPUT` (log line) |
+| 4+n | both | bulk FIFO *n*: n=0 TDI in / TDO out, n=1 TMS (ANY_SEQUENCE only) |
+
+* FIFO data is a strictly ordered stream per mux. Each command that carries
+  bulk data takes its bytes from the FIFO stream in command order.
+* **Critical:** the client drops each received FIFO packet into the RX FIFO at
+  the head of its per-mux queue, which is one buffer per command. A packet larger than the
+  remaining space hits `AJI_DEBUG_ASSERT`/NULL. So the server must **packetize
+  each command's TDO output separately** and never coalesce two commands. See `Link.send_fifo`.
+* FIFO data may arrive before or after the mux-0 response. The client accepts both.
+  The server sends FIFO output first, then the response.
+
+### 1.2 Messages: `jtag_message.h`
+
+* A mux-0 payload is a list of **blocks**: `[code, 0, len_hi, len_lo] + body`,
+  where `len` includes the header. Request blocks carry a command code, and response
+  blocks carry an `AJI_ERROR` code, one per request block and in the same order.
+* Body field types: `int` = BE u32, `long` = BE u64, `string` = u8 length + bytes
+  (≤255), `raw`.
+* **Packing:** with `AJI_PACK_AUTO/MANUAL/STREAM` the client queues many
+  commands (up to 64 deferred, 32 outputs) into one packet and *assumes
+  success*. A packet that starts with `CONTINUE_COMMANDS` continues the previous
+  batch. If a command fails, the client stops reading the remaining response blocks.
+  The server mirrors this: after an error it skips the rest of the packet and any
+  following `CONTINUE_COMMANDS` packet. It still consumes their FIFO data so the
+  streams stay in sync.
+
+### 1.3 Handshake: `AJI_CLIENT::prepare_connection`
+
+```
+srv → cli  mux0 (no block header): string "JTAG Server\r\n", int version, int authtype
+           [authtype 0xF0: + 16-byte challenge]
+cli → srv  (if MD5) AUTHENTICATE_MD5 { raw16 = MD5(challenge || password) }  → resp
+cli → srv  USE_PROTOCOL_VERSION{int v} + GET_VERSION_INFO
+srv → cli  resp{int server_flags}  resp{string info, int pgm_parts_ver, string server_path}
+```
+A local client has no password, so loopback connections must get `authtype 0`.
+Remote clients get the MD5 challenge.
+
+### 1.4 Commands the server implements (v13 layouts)
+
+| cmd | request body | response body / FIFO |
+|-----|--------------|----------------------|
+| GET_HARDWARE 0x80 | int want_ver | int n, int fifo_len; FIFO0: n × {int chain_id, str hw_name, str port, int chain_type, str dev_name, int features} |
+| LOCK_CHAIN 0xA2 | int chain, int timeout_ms | (CHAIN_IN_USE may add blocker info) |
+| UNLOCK_CHAIN 0xA3 | int chain | |
+| SCAN_CHAIN 0xA4 / READ_CHAIN 0xA5 | int chain, int tag, int autoscan | int tag, int n, int fifo_len (0 = unchanged); FIFO0: n × {int idcode, int irlen, int devfeat, int 0, int 0, str name} |
+| DEFINE_DEVICE 0xA7 | int chain(0=global), int pos, int idcode, int irlen, int feat, int mask, int 0, str name | |
+| OPEN_DEVICE 0xA8 | int chain, int pos, int n, n × {int type, int len, long value}, str app | int open_id |
+| OPEN_ENTIRE_CHAIN 0xA9 | int chain, int style-1, str app | int open_id |
+| LOCK_DEVICE 0xC1 / UNLOCK_DEVICE 0xC2 / CLOSE_DEVICE 0xC0 | int open_id [, int timeout] | |
+| UNLOCK_LOCK_DEVICE 0xD3 | int a, int b: (open,open), (chain,open) or (open,chain) | |
+| ACCESS_IR 0xC5 | int open, int instr, int flags | int captured_ir |
+| ACCESS_IR_FIFO 0xCF (whole chain) | int open, int flags, int len; FIFO0 in | FIFO0 out if flags&1 |
+| ACCESS_DR 0xC7 | int open, len, flags, w_off, w_len, r_off, r_len, batch; FIFO0 in: ⌈w_len/8⌉×batch | FIFO0 out ⌈r_len/8⌉×batch; int timestamp (v11+) |
+| ANY_SEQUENCE 0xC9 | int open, int n, int want_tdo; FIFO0 TDI, FIFO1 TMS | FIFO0 TDO |
+| RUN_TEST_IDLE 0xCA | int open, int clocks, int flags (v12+) | |
+| TEST_LOGIC_RESET 0xCB / DELAY_MICROSECONDS 0xCE | int open [, int µs] | |
+| SET/GET_PARAMETER 0xAA/0xAB | int chain, str name [, int value] | [int value] |
+| GET_DEFINED_DEVICES 0x84, GET_QUARTUS_DEVICES 0x89 | | lists (empty is fine) |
+
+`UNLOCK_LOCK_DEVICE` overloads chain IDs and open IDs, so the server keeps the
+two ID spaces disjoint: chains use 1…, opens use 0x1000….
+
+### 1.5 What stays client-side
+
+SLD hub/node discovery (`aji_get_nodes`), node opens (`aji_open_node`), overlay
+handling and USER0/USER1 dummy bits are all built on ACCESS_IR/ACCESS_DR in the
+client. The server only needs to set `AJI_DEVFEAT_POSSIBLE_HUB` (4) on
+Intel FPGA TAPs (IDCODE[11:0] = 0x0DD) so that hub enumeration is attempted.
+SignalTap, System Console, In-System Sources & Probes and Virtual JTAG therefore
+need nothing extra from the server.
+
+### 1.6 Semantics the server must provide
+
+* **TAP state after operations:** the client tracks `UPDATE_IR` after IR,
+  `UPDATE_DR` after DR (or `PAUSE_DR` with `END_PAUSE_DR`), `RUN_TEST_IDLE`
+  after RTI and `TEST_LOGIC_RESET` after TLR. `ANY_SEQUENCE` TMS bits are computed
+  from that state, so the engine really ends scans in Update-xR rather than parking in RTI.
+* **Individual TAP opens:** the other TAPs are put in BYPASS (IR all ones) and
+  padded with 1 bit each. Positions count from TDO (pos 0 = nearest TDO).
+* **Re-lock restore:** when an open regains the lock, its last instruction is
+  restored before the next DR scan (`ChainController.ensure_ir`).
+* **DR flags:** `UNUSED_0/0_OMIT/X` let unwritten bits be zero. With `flags=0` the
+  unwritten bits must be preserved, which means recirculating TDO→TDI.
+
+---
+
+## 2. USB-Blaster v1 (from OpenOCD `usb_blaster.c`)
+
+The hardware is an FT245BM (USB FIFO, VID:PID 09FB:6001) in front of an EPM7064 CPLD.
+
+* **Bit-bang byte** (b7=0): `b6 READ | b5 LED/OE | b4 TDI | b3 nCS | b2 nCE | b1 TMS | b0 TCK`.
+  One TCK takes two bytes (TCK low, then TCK high). With READ, the device returns one byte
+  whose bit0 is TDO.
+* **Byte-shift** (b7=1): `b6 READ | N (≤63)`, followed by N bytes clocked LSB-first on TDI
+  with TMS held. With READ, N TDO bytes come back. This is the only fast path.
+* Rules: TCK must be low before a byte-shift block. The last bit of a scan goes out
+  bit-banged so TMS can rise (→ Exit1). OpenOCD also keeps each header and its payload inside
+  one 64-byte USB packet, and starts with a 2048-TCK "wipeout".
+* IN packets carry a 2-byte FTDI modem status per 64-byte packet. This is stripped in
+  `FtdiUsbTransport.read`.
+* **Flow control:** the FT245BM has 128 B host→device and 384 B device→host
+  buffers. If the host keeps writing while TDO read-backs pile up past 384 B, the
+  CPLD stalls and the host write blocks, which deadlocks the link. OpenOCD avoids this by reading after
+  every 63-byte chunk, which is slow.
+
+**Our encoder** (`ajiserver/cable/usb_blaster.py`) is written from the adapter's behaviour
+described above. It is not a translation of OpenOCD's driver, and it differs in three ways:
+* No packet-alignment rule. The CPLD reads from a byte FIFO and never sees USB packet
+  boundaries. Hardware stress tests pass without the rule (see 4a).
+* Resync on open: 64 idle bytes, which complete any half-finished shift block, then a purge.
+* TDO reads are pipelined with a hard cap of `read_budget` bytes in flight (default 192), and
+  are tracked as segments rather than one entry per byte.
+
+---
+
+## 3. Glue mapping
+
+| AJI operation | engine / cable sequence |
+|---------------|-------------------------|
+| SCAN_CHAIN | TLR → DR-shift 1s, parse IDCODE(32)/BYPASS(1) bits → IR: shift 1024×0 then 1024×1 and count the zeros, which gives the total IR length and leaves all IRs = BYPASS (never EXTEST) → split by device table, `DEFINE_DEVICE`, or deduce one unknown |
+| ACCESS_IR(pos, i) | IR scan of Σirlen bits: i at pos's offset, 1s elsewhere → Update-IR, return pos's captured slice |
+| ACCESS_DR(pos) | ensure IR (restore), DR scan of `pre + len + post` bits (pre/post = 1 per BYPASS TAP, 32 per TAP left in IDCODE) → Update-DR / Pause-DR; batch = repeated scans |
+| ACCESS_IR_FIFO / ACCESS_DR on whole-chain open | raw IR/DR scan of the given length |
+| ANY_SEQUENCE | bit-banged TMS/TDI per clock, state tracked by walking TMS |
+| RUN_TEST_IDLE(n) | goto RTI, n clocks via byte-shift (TMS held 0), optionally → Select-DR |
+| TEST_LOGIC_RESET | 5×TMS=1 |
+| DELAY_MICROSECONDS | flush USB queue, then sleep |
+
+All hardware work for a chain runs on that chain's single worker thread. The asyncio
+loop only does networking, so one slow USB transfer never blocks other clients' I/O.
+Locks (`LOCK_CHAIN`/`LOCK_DEVICE`, with timeouts) serialize clients on a chain.
+
+---
+
+## 4. Making Quartus use it
+
+1. **Driver:** bind the USB-Blaster to WinUSB or libusbK with Zadig. On Linux, use a udev rule.
+   Quartus' own `jtagserver` then no longer sees the cable. That's intended, because this server replaces it.
+2. **Option A, replace the local server:** stop the Intel JTAG server (`jtagserver --stop`,
+   or stop the "Intel(R) FPGA JTAG Server" Windows service; on Linux `killall jtagd`)
+   and run `python -m ajiserver` on 127.0.0.1:1309. Quartus clients connect to
+   localhost:1309 and get `authtype 0`.
+   Caveat: the client tries to **start** `jtagserver.exe --start` if nothing is listening, so
+   start ours first. Setting the service to *Disabled* is the most robust option.
+3. **Option B, side by side:** run `python -m ajiserver --host 0.0.0.0 --port 13090 --password X`.
+   In Quartus Programmer, open *Hardware Setup → JTAG Settings → Add Server*,
+   or run `jtagconfig --addserver <host>:13090 X`. Remote server names with `:port` are
+   supported by the client's LOOKUP state. `"localhost"` itself is rejected by
+   `add_remote_server`, so use the machine's IP or hostname. Remote connections use MD5 auth.
+4. Run with `-v` to log every command. Unknown commands and parameters are logged at
+   WARNING/INFO. That's how gaps between libaji_client v13 and newer Quartus
+   clients will show up.
+
+---
+
+## 4a. Hardware results (Quartus 22.1std, USB-Blaster clone, Cyclone V 5CEFA9, 2026-12-05)
+
+Setup: the Altera JTAG Server service was left running on 1309 (no admin rights).
+Ours ran on `--port 13090 --password test123` and was added with
+`jtagconfig --addserver 127.0.0.1:13090 test123`. Quartus shows it as
+`USB-Blaster on 127.0.0.1:13090 [USB-0]`. A loopback client got authtype 0.
+
+| Operation | Result | Time |
+|---|---|---|
+| `jtagconfig -n` (incl. SLD hub nodes) | OK | <1 s |
+| `quartus_pgm -o "p;blinky.sof@1"` | OK, design runs | ~20 s |
+| `pvi;…jic@1` (Serial Flash Loader: erase, program, CRC verify) | OK | 4 min 16 s |
+| `v;…jic@1` | OK, 3 of 3 runs | ~30 s |
+
+Findings:
+* **Commands beyond v13 that Quartus 22.1 sends** (missing from libaji_client's
+  enum, whose gaps line up with them):
+  * `0xC6 ACCESS_IR_MULTIPLE`: body `flags, n, n×(open_id, instr)`. The response is one
+    int of captured IR per TAP. That response layout is a guess, but Quartus accepts it.
+  * `0xC8 ACCESS_DR_MULTIPLE`: body `n, flags, n×(open_id, length, w_off, w_len, r_off, r_len)`.
+    Write and read data go per TAP, in order, on FIFO 0. The response carries a timestamp (v11+).
+  * The Programmer uses both for the IDCODE check and to send the SOF bitstream.
+    Without them, SOF loading fails with "found JTAG ID 0x00000000".
+  * `0x88` (body: one int, 0) and `GET_PARAMETER_BLOCK "CapturedDR"`: answered
+    UNIMPLEMENTED, and Quartus carries on.
+* **SFL traffic** goes through `OPEN_ENTIRE_CHAIN` ("SLD HUB CLIENT") using raw
+  `ACCESS_IR_FIFO` (USER1 0x00E / USER0 0x00C) and chain DRs with `flags=NO_SHORT`.
+  A full `pvi` makes about 250k IR scans, about 250k small DR scans and about 60k delays.
+  It is limited by round trips, not by bandwidth.
+* **USB-Blaster read pipeline:**
+  * This clone silently **dropped a TDO byte with ~305–320 bytes in flight**. It was clean
+    at ≤256 over 150 × 8 kbit reads. The failure was always a short byte count, never a
+    flipped bit, which points to the adapter's buffer rather than JTAG signal integrity.
+  * The budget is now a hard cap (`--read-budget`, default 192). A read error purges the
+    cable and resets the TAP so later operations stay in sync.
+  * `tools/hwtest.py` is a BYPASS-loopback stress test to measure another adapter.
+* **Reconfiguration after JIC:** Quartus' `i` step sends no PULSE_NCONFIG for this flow, so
+  the FPGA keeps running the SFL image. Loading PULSE_NCONFIG (IR 0x001) through the
+  server did reconfigure the FPGA: the SFL design disappeared. The board then did not come
+  up from flash, which is suspected to be a JIC generation issue.
+
+---
+
+## 5. Risks and open items (in priority order)
+
+1. **Newer Quartus clients:** libaji_client is v13 (Quartus 17.0). The server advertises 13
+   and newer clients negotiate down, but Quartus 22.1 still sends 0xC6/0xC8 (now
+   implemented) and 0x88 (not implemented); see 4a. SignalTap and System Console are still untested.
+   `tools/aji_client.py` can also be pointed at a real jtagd for side-by-side comparison.
+2. **`flags=0` preserve semantics** (ACCESS_DR with partial write): currently zero-filled, with a warning.
+   An exact implementation needs per-bit read→write round trips, or a capture-then-rewrite
+   scheme. Check which Quartus tools actually use `flags=0` with partial windows.
+3. **Claims** (`AJI_CLAIM_*`) are recorded but not enforced across opens.
+4. **Large streaming DR** (bitstream programming via `AJI_PACK_STREAM`): the whole
+   write buffer is collected before the scan runs. It should execute incrementally and
+   send `PROGRESS` notifications on mux 1. Programming throughput is bounded by
+   Python + USB-Blaster v1 (~6 Mbit/s raw byte-shift, much less with read-back).
+5. **Error-batch semantics:** the skip-after-error behaviour is inferred from the client.
+   Confirm it with a packet capture against a real jtagd (look at the `-vv` trace format).
+6. **CHAIN_IN_USE blocker info** (app name + IP) is not sent. The client copes,
+   but the UI shows less detail.
+7. Hot-plug and multiple cables (one `HwChain` per cable), the `JtagClock` parameter, `WATCH_DATA`
+   and `ADD/REMOVE_HARDWARE` are not implemented.
+8. ANY_SEQUENCE is fully bit-banged. Long TMS=0 runs could use byte-shift.

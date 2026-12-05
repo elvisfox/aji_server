@@ -1,0 +1,63 @@
+# pyajiserver: Intel JTAG Server (AJI) protocol server for USB-Blaster
+
+A Python replacement for Quartus' `jtagserver`/`jtagd` that drives a USB-Blaster (v1).
+Clients built on `intel/libaji_client`, and Quartus itself, connect to it over TCP
+(port 1309 by default).
+
+**Status: early, but working on real hardware.** Tested with Quartus 22.1std, a USB-Blaster
+clone and a Cyclone V (5CEFA9). The following work:
+- `jtagconfig -n`, including the SLD hub nodes;
+- SOF loading;
+- JIC programming and verification through Quartus' Serial Flash Loader.
+
+SignalTap and System Console are not tested yet. See `docs/ANALYSIS.md` for the protocol
+write-up, design, hardware results and open items.
+
+## Quick start
+
+```
+git clone --recursive <this repo>      # or: git submodule update --init  (references only)
+pip install pyusb                      # + bind the USB-Blaster to WinUSB with Zadig on Windows
+python -m ajiserver -v                 # USB-Blaster on 127.0.0.1:1309 (replaces Quartus' server)
+python -m ajiserver --port 13090 --password X -v    # side by side with Quartus' own server
+jtagconfig --addserver 127.0.0.1:13090 X            # ...and register it with Quartus
+python -m ajiserver --cable sim --port 13090 -v     # no hardware: simulated Blaster + chain
+python tools/aji_client.py 127.0.0.1:13090          # jtagconfig-like probe
+python tools/reconfig.py 127.0.0.1:13090            # PULSE_NCONFIG: reboot the FPGA from flash
+python tools/hwtest.py                 # USB-Blaster read-path stress test (server stopped)
+python tests/test_sim.py               # or: python -m pytest tests -q
+```
+
+If reads time out with your adapter, lower `--read-budget` (default 192). Clones drop data
+when too many TDO bytes are in flight.
+
+## Layout
+
+- `ajiserver/protocol.py`: wire format.
+- `link.py`: framing and channel multiplexing.
+- `server.py`: sessions, locks and command handlers.
+- `chain.py`: turns per-TAP operations into whole-chain scans.
+- `jtag/`: TAP state machine and engine.
+- `cable/`: USB-Blaster encoder, FT245 USB transport and simulator.
+- `tools/`: test client and hardware utilities.
+
+## References
+
+These projects were studied to build this server. They are included as git submodules
+under `ref/`, for reference only. They are not built or imported.
+
+- **[intel/libaji_client](https://github.com/intel/libaji_client)** (MIT): the open-source
+  client of the AJI "JTAG Server" protocol. It is the source of the wire format, the
+  command layouts and the protocol semantics.
+- **[OpenOCD](https://github.com/openocd-org/openocd)** (GPL-2.0-or-later): its USB-Blaster
+  driver (`src/jtag/drivers/usb_blaster/`) documents the adapter's byte protocol, and its
+  `tcl/` configs list the Intel/Altera IDCODEs and IR lengths.
+  `ajiserver/cable/usb_blaster.py` contains no OpenOCD code. It was written from the
+  adapter's byte protocol and verified on hardware.
+
+Commands that Quartus 22.1 sends beyond libaji_client (`0xC6`/`0xC8`) were worked out
+from traffic captured with this server.
+
+## License
+
+BSD 3-Clause, see [LICENSE](LICENSE).

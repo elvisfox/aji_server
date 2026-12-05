@@ -1,0 +1,6 @@
+[submodule "ref/libaji_client"]
+	path = ref/libaji_client
+	url = https://github.com/intel/libaji_client.git
+[submodule "ref/openocd"]
+	path = ref/openocd
+	url = https://github.com/openocd-org/openocd.git

@@ -1,0 +1,104 @@
+"""Packet framing and mux demultiplexing for one client connection."""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from .protocol import MAX_PACKET, MUX_CMD, MUX_FIFO_BASE, MUX_NOTIFY, packet_header
+
+log = logging.getLogger(__name__)
+
+
+class ByteStream:
+    """In-order byte queue for one inbound FIFO mux (TDI on 4, TMS on 5, ...)."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self.cond = asyncio.Condition()
+        self.closed = False
+
+    async def feed(self, data: bytes) -> None:
+        async with self.cond:
+            self.buf += data
+            self.cond.notify_all()
+
+    async def close(self) -> None:
+        async with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+    async def read(self, n: int) -> bytes:
+        if n == 0:
+            return b""
+        async with self.cond:
+            await self.cond.wait_for(lambda: len(self.buf) >= n or self.closed)
+            if len(self.buf) < n:
+                raise ConnectionError("connection closed while waiting for FIFO data")
+            out = bytes(self.buf[:n])
+            del self.buf[:n]
+            return out
+
+
+class Link:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.r = reader
+        self.w = writer
+        self.commands: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.fifos = [ByteStream() for _ in range(12)]     # mux 4..15
+        self.peer = writer.get_extra_info("peername")
+
+    # ---------------------------------------------------------------- receive
+    async def read_loop(self) -> None:
+        try:
+            while True:
+                hdr = await self.r.readexactly(2)
+                h = (hdr[0] << 8) | hdr[1]
+                mux, n = h >> 12, (h & 0x0FFF) + 1
+                data = await self.r.readexactly(n)
+                if log.isEnabledFor(5):
+                    log.log(5, "RX mux%d %s", mux, data.hex())
+                if mux == MUX_CMD:
+                    await self.commands.put(data)
+                elif mux >= MUX_FIFO_BASE:
+                    await self.fifos[mux - MUX_FIFO_BASE].feed(data)
+                elif mux == MUX_NOTIFY:
+                    log.debug("ignoring notify from client: %s", data.hex())
+                else:
+                    log.debug("ignoring packet on unused mux %d", mux)
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            await self.commands.put(None)
+            for f in self.fifos:
+                await f.close()
+
+    def fifo(self, index: int) -> ByteStream:
+        return self.fifos[index]
+
+    # ---------------------------------------------------------------- send
+    def _send(self, mux: int, data: bytes) -> None:
+        if log.isEnabledFor(5):
+            log.log(5, "TX mux%d %s", mux, data.hex())
+        self.w.write(packet_header(mux, len(data)) + data)
+
+    def send_command_packet(self, data: bytes) -> None:
+        if len(data) > MAX_PACKET:
+            raise ValueError(f"response packet too long ({len(data)} bytes)")
+        self._send(MUX_CMD, data)
+
+    def send_fifo(self, index: int, data: bytes) -> None:
+        """Send the complete output of ONE command on FIFO `index`.
+
+        The client stores each packet into the RX FIFO at the head of its queue
+        and asserts if a packet overruns it, so packets must never straddle
+        two commands' outputs: call this once per command.
+        """
+        mux = MUX_FIFO_BASE + index
+        for off in range(0, len(data), MAX_PACKET):
+            self._send(mux, data[off:off + MAX_PACKET])
+
+    async def drain(self) -> None:
+        await self.w.drain()
+
+    def close(self) -> None:
+        self.w.close()

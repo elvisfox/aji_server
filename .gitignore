@@ -1,0 +1,7 @@
+# local test design (not part of the project)
+blinky_5cefa9/
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log

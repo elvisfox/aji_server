@@ -1,0 +1,253 @@
+"""Chain controller: turns per-TAP AJI operations into whole-chain JTAG scans.
+
+AJI positions count from TDO: position 0 is the TAP nearest TDO.  In a scan
+bit vector (bit 0 = first shifted) a TAP's bits sit after the bits of all TAPs
+with a lower position, for both TDI and TDO.
+
+Model of the other TAPs:
+  * IR scans for one TAP load BYPASS (all ones) into every other TAP.
+  * hw_ir[] tracks what is really in each IR: an int opcode, IDCODE (after
+    Test-Logic-Reset) or None (unknown, e.g. after raw whole-chain access).
+  * Before a DR scan we make sure the target holds the IR its open expects
+    (that is the AJI "restore instruction after re-lock" behaviour) and that
+    the other TAPs are in a state of known DR length, re-shifting IR if needed.
+
+Everything here is synchronous and must run on the chain's worker thread.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+
+from . import devices as devdb
+from .jtag.engine import JtagEngine, mask
+from .jtag.tap import Tap
+from .protocol import DevFeat, Err
+
+log = logging.getLogger(__name__)
+
+IDCODE = "IDCODE"          # marker: TAP is in its post-reset instruction
+MAX_TAPS = 32
+MAX_IR = 1024
+
+
+class ChainError(Exception):
+    def __init__(self, code: int, msg: str = "") -> None:
+        super().__init__(msg or str(code))
+        self.code = code
+
+
+@dataclass
+class Device:
+    idcode: int | None           # None = TAP without IDCODE (BYPASS after reset)
+    irlen: int                   # 0 = unknown -> client gets DEVICE_NOT_CONFIGURED
+    name: str = ""
+    features: int = 0
+
+    @property
+    def aji_idcode(self) -> int:
+        return self.idcode or 0
+
+
+class ChainController:
+    def __init__(self, engine: JtagEngine) -> None:
+        self.e = engine
+        self.devices: list[Device] = []
+        self.hw_ir: list[object] = []
+        self.defined: dict[int, tuple[int, str, int]] = {}   # idcode -> (irlen, name, features)
+
+    # ------------------------------------------------------------ detection
+    def scan(self) -> list[Device]:
+        e = self.e
+        # 1. IDCODE / BYPASS bits after reset, shifting ones in.
+        e.reset()
+        nbits = 32 * MAX_TAPS + 32
+        tdo = e.shift_dr(mask(nbits), nbits, True, end=Tap.RUN_TEST_IDLE)
+        ids: list[int | None] = []
+        pos = 0
+        while pos + 32 <= nbits and len(ids) <= MAX_TAPS:
+            if (tdo >> pos) & 1:
+                word = (tdo >> pos) & 0xFFFFFFFF
+                if word == 0xFFFFFFFF:
+                    break
+                ids.append(word)
+                pos += 32
+            else:
+                ids.append(None)
+                pos += 1
+        if not ids:
+            raise ChainError(37, "no devices (TDO stuck high?)")
+        if len(ids) > MAX_TAPS:
+            raise ChainError(87, "chain broken (TDO stuck low?)")
+
+        # 2. Total IR length: fill with zeros, then ones; count the zeros that
+        #    come back.  The IRs end up all-ones (BYPASS), never EXTEST.
+        tdo = e.shift_ir(mask(MAX_IR) << MAX_IR, 2 * MAX_IR, True, end=Tap.RUN_TEST_IDLE)
+        ones = tdo >> MAX_IR
+        total_ir = (ones & -ones).bit_length() - 1 if ones else -1
+        if total_ir <= 0:
+            raise ChainError(87, "cannot measure IR length")
+
+        # 3. Split total IR among TAPs: definitions, then database, then deduce
+        #    a single unknown from the total.
+        devs: list[Device] = []
+        for idc in ids:
+            name, irlen, hub = devdb.lookup(idc)
+            feats = int(DevFeat.POSSIBLE_HUB) if hub else 0
+            if idc is not None and idc in self.defined:
+                irlen, name, feats = self.defined[idc]
+            devs.append(Device(idc, irlen or 0, name, feats))
+        unknown = [d for d in devs if not d.irlen]
+        known = sum(d.irlen for d in devs)
+        if len(unknown) == 1 and total_ir - known >= 2:
+            unknown[0].irlen = total_ir - known
+        elif not unknown and known != total_ir:
+            log.warning("IR length mismatch: measured %d, database says %d", total_ir, known)
+        elif len(unknown) > 1:
+            log.warning("%d TAPs with unknown IR length; use DEFINE_DEVICE", len(unknown))
+
+        e.reset()
+        e.goto(Tap.RUN_TEST_IDLE)
+        self.devices = devs
+        self.hw_ir = [IDCODE] * len(devs)
+        self.total_ir = total_ir
+        log.info("chain: %s", ", ".join(
+            f"{d.aji_idcode:08X}/{d.irlen}" for d in devs))
+        return devs
+
+    def define(self, position: int | None, idcode: int, irlen: int, name: str,
+               features: int) -> None:
+        if position is None:
+            self.defined[idcode] = (irlen, name, features)
+            return
+        if position >= len(self.devices):
+            raise ChainError(39)
+        d = self.devices[position]
+        d.irlen, d.name, d.features = irlen, name or d.name, features
+
+    # ------------------------------------------------------------ helpers
+    def _dev(self, pos: int) -> Device:
+        if pos >= len(self.devices):
+            raise ChainError(39)
+        d = self.devices[pos]
+        if d.irlen < 2:
+            raise ChainError(42)
+        return d
+
+    def _ir_layout(self) -> list[int]:
+        offs, o = [], 0
+        for d in self.devices:
+            if d.irlen < 2:
+                raise ChainError(42, "unknown IR length in chain")
+            offs.append(o)
+            o += d.irlen
+        return offs
+
+    def _dr_pad(self, q: int) -> int | None:
+        """DR length of a TAP we are not talking to, or None if unknown."""
+        d, ir = self.devices[q], self.hw_ir[q]
+        if ir == IDCODE:
+            return 32 if d.idcode is not None else 1
+        if isinstance(ir, int) and ir == mask(d.irlen):
+            return 1
+        return None
+
+    # ------------------------------------------------------------ per-TAP ops
+    def access_ir(self, pos: int, instruction: int) -> int:
+        return self.access_ir_multi({pos: instruction})[pos]
+
+    def access_ir_multi(self, instrs: dict[int, int]) -> dict[int, int]:
+        """One IR scan loading instrs[pos] into each listed TAP, BYPASS elsewhere.
+        Returns the captured IR of each listed TAP."""
+        offs = self._ir_layout()
+        total = sum(x.irlen for x in self.devices)
+        tdi = mask(total)
+        for pos, instr in instrs.items():
+            d = self._dev(pos)
+            tdi = tdi & ~(mask(d.irlen) << offs[pos]) | ((instr & mask(d.irlen)) << offs[pos])
+        tdo = self.e.shift_ir(tdi, total, True, end=Tap.UPDATE_IR)
+        self.hw_ir = [mask(x.irlen) for x in self.devices]
+        for pos, instr in instrs.items():
+            self.hw_ir[pos] = instr
+        return {pos: (tdo >> offs[pos]) & mask(self.devices[pos].irlen) for pos in instrs}
+
+    def ensure_ir(self, pos: int, want: object) -> None:
+        self.ensure_ir_multi({pos: want})
+
+    def ensure_ir_multi(self, wants: dict[int, object]) -> None:
+        """Make sure each listed TAP holds the wanted instruction (None = keep
+        whatever it has) and every other TAP has a known DR length."""
+        wants = {p: (self.hw_ir[p] if w is None else w) for p, w in wants.items()}
+        others_ok = all(self._dr_pad(q) is not None
+                        for q in range(len(self.devices)) if q not in wants)
+        if others_ok and all(self.hw_ir[p] == w for p, w in wants.items()):
+            return
+        if all(isinstance(w, int) for w in wants.values()):
+            self.access_ir_multi(wants)                       # type: ignore[arg-type]
+        elif all(w == IDCODE for w in wants.values()) or len(wants) == 1:
+            self.e.reset()                     # IDCODE or unknown: back to reset state
+            self.hw_ir = [IDCODE] * len(self.devices)
+        else:
+            raise ChainError(Err.IR_MULTIPLE, "mixed IDCODE / explicit instructions")
+
+    def access_dr(self, pos: int, want_ir: object, length: int, tdi: int, read: bool,
+                  end: Tap) -> int:
+        return self.access_dr_multi([(pos, want_ir, length, tdi)], read, end)[0]
+
+    def access_dr_multi(self, items: list[tuple[int, object, int, int]], read: bool,
+                        end: Tap) -> list[int]:
+        """One DR scan through several TAPs.  items = (pos, wanted IR, length, tdi);
+        returns the captured bits of each item."""
+        by_pos = {}
+        for i, (pos, want, length, _) in enumerate(items):
+            self._dev(pos)
+            if pos in by_pos:
+                raise ChainError(Err.INVALID_PARAMETER, "TAP listed twice")
+            by_pos[pos] = i
+        self.ensure_ir_multi({pos: want for pos, want, _, _ in items})
+        tdi_all, total, offs = 0, 0, {}
+        for q in range(len(self.devices)):
+            if q in by_pos:
+                _, _, length, tdi = items[by_pos[q]]
+                offs[q] = total
+                tdi_all |= (tdi & mask(length)) << total
+                total += length
+            else:
+                total += self._dr_pad(q)
+        tdo = self.e.shift_dr(tdi_all, total, read, end=end) or 0
+        return [(tdo >> offs[pos]) & mask(length) for pos, _, length, _ in items]
+
+    # ------------------------------------------------------------ whole chain
+    def raw_ir(self, length: int, tdi: int, read: bool) -> int:
+        self.hw_ir = [None] * len(self.devices)
+        return self.e.shift_ir(tdi, length, read, end=Tap.UPDATE_IR) or 0
+
+    def raw_dr(self, length: int, tdi: int, read: bool, end: Tap) -> int:
+        return self.e.shift_dr(tdi, length, read, end=end) or 0
+
+    def any_sequence(self, n: int, tdi: int, tms: int, read: bool) -> int:
+        tdo, shifted_ir = self.e.raw(tms, tdi, n, read)
+        if shifted_ir:
+            self.hw_ir = [None] * len(self.devices)
+        if self.e.state == Tap.TEST_LOGIC_RESET:
+            self.hw_ir = [IDCODE] * len(self.devices)
+        return tdo or 0
+
+    def run_test_idle(self, clocks: int, exit_rti: bool) -> None:
+        self.e.run_test_idle(clocks, exit_rti)
+
+    def test_logic_reset(self) -> None:
+        self.e.reset()
+        self.hw_ir = [IDCODE] * len(self.devices)
+
+    def delay_us(self, us: int) -> None:
+        self.e.sleep_us(us)
+
+    def flush(self) -> None:
+        self.e.flush()
+
+    def recover(self) -> None:
+        """After a cable error: TAP state is unknown, so go through Test-Logic-Reset."""
+        self.e.reset()
+        self.e.flush()
+        self.hw_ir = [IDCODE] * len(self.devices)
