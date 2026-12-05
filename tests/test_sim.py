@@ -195,6 +195,73 @@ def test_protocol_end_to_end():
         st.stop()
 
 
+def test_overlay_restored_between_clients():
+    """AJI lock semantics: each open finds its IR *and* SLD-hub overlay (node
+    select) as it left them, even when other clients switched nodes meanwhile.
+    Mirrors OpenOCD + System Console + SignalTap sharing one hub."""
+    st = ServerThread()
+    user0, user1 = 0x00C, 0x00E
+    st.sim.devices[0].hub_nodes = {}                     # FPGA (tap 0) has a hub
+    st.sim.devices[0].regs[user1] = [32, 0]              # 32-bit overlay register
+    hub_claims = [(0x0300, 0, user1), (0x0500, 0, user0)]
+    try:
+        a = AjiClient("127.0.0.1", st.port)
+        b = AjiClient("127.0.0.1", st.port)
+        cl = AjiClient("127.0.0.1", st.port)
+        a.lock_chain(1)
+        a.read_chain(1, scan=True)
+        oa = a.open_device(1, 0, hub_claims)
+        a.unlock_chain(1)
+        b.lock_chain(1)
+        ob = b.open_device(1, 0, hub_claims)
+        b.unlock_chain(1)
+        cl.lock_chain(1)
+        oc = cl.transact([(Cmd.OPEN_ENTIRE_CHAIN, [("i", 1), ("i", 0), ("s", "raw")])])[0].int()
+        cl.unlock_chain(1)
+
+        def lock(c, o):
+            c.transact([(Cmd.LOCK_DEVICE, [("i", o), ("i", 1000)])])
+
+        def unlock(c, o):
+            c.transact([(Cmd.UNLOCK_DEVICE, [("i", o)])])
+
+        def select(c, o, node, value):                   # per-TAP open
+            c.access_ir(o, user1)
+            c.access_dr(o, 32, node, False)
+            c.access_ir(o, user0)
+            c.access_dr(o, 32, value, False)
+
+        # whole chain: FPGA IR bits 0..9, HPS (irlen 4) bits 10..13 in BYPASS;
+        # DR = FPGA register (32) + HPS bypass (1)
+        def raw_ir(instr):
+            v = instr | (0xF << 10)
+            cl.transact([(Cmd.ACCESS_IR_FIFO, [("i", oc), ("i", 0), ("i", 14)])],
+                        fifo0=v.to_bytes(2, "little"))
+
+        def raw_dr(value=None):
+            wlen = 33 if value is not None else 0
+            cl.transact([cl.dr_cmd(oc, 33, wlen=wlen, rlen=33)],
+                        fifo0=(value or 0).to_bytes(5, "little") if wlen else b"")
+            return int.from_bytes(cl.fifo_take(5), "little") & 0xFFFFFFFF
+
+        lock(a, oa); select(a, oa, 1, 0xAAAA); unlock(a, oa)
+        lock(b, ob); select(b, ob, 2, 0xBBBB); unlock(b, ob)
+        lock(cl, oc); raw_ir(user1); raw_dr(3); raw_ir(user0); raw_dr(0xCCCC); unlock(cl, oc)
+
+        # each client reads USER0 again without touching IR or overlay
+        lock(a, oa); assert a.access_dr(oa, 32, None, True) == 0xAAAA; unlock(a, oa)
+        lock(cl, oc); assert raw_dr() == 0xCCCC; unlock(cl, oc)
+        lock(b, ob); assert b.access_dr(ob, 32, None, True) == 0xBBBB; unlock(b, ob)
+        # (read-only scans shift zeros in, so the nodes read above now hold 0)
+        lock(b, ob); b.access_dr(ob, 32, 0x1234, False); unlock(b, ob)
+        lock(a, oa); assert a.access_dr(oa, 32, None, True) == 0; unlock(a, oa)
+        lock(b, ob); assert b.access_dr(ob, 32, None, True) == 0x1234; unlock(b, ob)
+        for c in (a, b, cl):
+            c.s.close()
+    finally:
+        st.stop()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

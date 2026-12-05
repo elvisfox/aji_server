@@ -162,6 +162,9 @@ class ClaimType(enum.IntEnum):
     OVERLAY_WEAK = 0x0801
 
 
+CLAIM_OVERLAY_BIT = 0x0200     # claim-type bit 9: this IR value selects the overlay register
+
+
 SERVER_ALLOW_REMOTE = 1
 AUTH_NONE = 0
 AUTH_MD5 = int(Cmd.AUTHENTICATE_MD5)

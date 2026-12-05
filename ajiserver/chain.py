@@ -9,15 +9,24 @@ Model of the other TAPs:
   * hw_ir[] tracks what is really in each IR: an int opcode, IDCODE (after
     Test-Logic-Reset) or None (unknown, e.g. after raw whole-chain access).
   * Before a DR scan we make sure the target holds the IR its open expects
-    (that is the AJI "restore instruction after re-lock" behaviour) and that
-    the other TAPs are in a state of known DR length, re-shifting IR if needed.
+    and that the other TAPs are in a state of known DR length, re-shifting IR
+    if needed.
+
+Overlay registers (SLD hub): on Intel devices USER1 selects the hub's "overlay"
+DR, whose value picks the debug node (and its virtual IR) that USER0 scans talk
+to.  AJI promises that after a lock "the values in the instruction and overlay
+registers will be preserved from the last call to unlock", so several clients
+(SignalTap, System Console, OpenOCD, ...) can interleave.  Each open therefore
+has a Context recording the IR and overlay values *it* last wrote; hw_overlay[]
+tracks what the hardware holds, and restore() puts a context back on lock.
+Whole-chain (raw) scans are decoded per TAP so they are tracked too.
 
 Everything here is synchronous and must run on the chain's worker thread.
 """
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import devices as devdb
 from .jtag.engine import JtagEngine, mask
@@ -29,6 +38,7 @@ log = logging.getLogger(__name__)
 IDCODE = "IDCODE"          # marker: TAP is in its post-reset instruction
 MAX_TAPS = 32
 MAX_IR = 1024
+SLD_OVERLAY_IR = 0x00E     # USER1 on Intel FPGAs: selects the SLD hub's overlay DR
 
 
 class ChainError(Exception):
@@ -49,11 +59,29 @@ class Device:
         return self.idcode or 0
 
 
+@dataclass
+class Context:
+    """Register values one AJI open expects to find again when it re-locks."""
+    ir: dict[int, int] = field(default_factory=dict)                  # pos -> instruction
+    overlay: dict[int, tuple[int, int]] = field(default_factory=dict)  # pos -> (len, value)
+
+
+Ctx = Context | dict[int, Context] | None     # whole-chain context, per-TAP contexts, or none
+
+
+def _ctx_for(ctx: Ctx, pos: int) -> Context | None:
+    if isinstance(ctx, Context):
+        return ctx
+    return ctx.get(pos) if ctx else None
+
+
 class ChainController:
     def __init__(self, engine: JtagEngine) -> None:
         self.e = engine
         self.devices: list[Device] = []
         self.hw_ir: list[object] = []
+        self.hw_overlay: list[tuple[int, int] | None] = []   # per TAP; None = unknown
+        self.overlay_ir: dict[int, int] = {}                 # pos -> overlay instruction
         self.defined: dict[int, tuple[int, str, int]] = {}   # idcode -> (irlen, name, features)
 
     # ------------------------------------------------------------ detection
@@ -110,6 +138,9 @@ class ChainController:
         e.goto(Tap.RUN_TEST_IDLE)
         self.devices = devs
         self.hw_ir = [IDCODE] * len(devs)
+        self.hw_overlay = [None] * len(devs)
+        self.overlay_ir = {i: SLD_OVERLAY_IR for i, d in enumerate(devs)
+                           if d.features & DevFeat.POSSIBLE_HUB}
         self.total_ir = total_ir
         log.info("chain: %s", ", ".join(
             f"{d.aji_idcode:08X}/{d.irlen}" for d in devs))
@@ -153,10 +184,10 @@ class ChainController:
         return None
 
     # ------------------------------------------------------------ per-TAP ops
-    def access_ir(self, pos: int, instruction: int) -> int:
-        return self.access_ir_multi({pos: instruction})[pos]
+    def access_ir(self, pos: int, instruction: int, ctx: Ctx = None) -> int:
+        return self.access_ir_multi({pos: instruction}, ctx)[pos]
 
-    def access_ir_multi(self, instrs: dict[int, int]) -> dict[int, int]:
+    def access_ir_multi(self, instrs: dict[int, int], ctx: Ctx = None) -> dict[int, int]:
         """One IR scan loading instrs[pos] into each listed TAP, BYPASS elsewhere.
         Returns the captured IR of each listed TAP."""
         offs = self._ir_layout()
@@ -169,6 +200,9 @@ class ChainController:
         self.hw_ir = [mask(x.irlen) for x in self.devices]
         for pos, instr in instrs.items():
             self.hw_ir[pos] = instr
+            c = _ctx_for(ctx, pos)
+            if c is not None:
+                c.ir[pos] = instr
         return {pos: (tdo >> offs[pos]) & mask(self.devices[pos].irlen) for pos in instrs}
 
     def ensure_ir(self, pos: int, want: object) -> None:
@@ -187,15 +221,16 @@ class ChainController:
         elif all(w == IDCODE for w in wants.values()) or len(wants) == 1:
             self.e.reset()                     # IDCODE or unknown: back to reset state
             self.hw_ir = [IDCODE] * len(self.devices)
+            self.hw_overlay = [None] * len(self.devices)
         else:
             raise ChainError(Err.IR_MULTIPLE, "mixed IDCODE / explicit instructions")
 
     def access_dr(self, pos: int, want_ir: object, length: int, tdi: int, read: bool,
-                  end: Tap) -> int:
-        return self.access_dr_multi([(pos, want_ir, length, tdi)], read, end)[0]
+                  end: Tap, ctx: Ctx = None) -> int:
+        return self.access_dr_multi([(pos, want_ir, length, tdi)], read, end, ctx)[0]
 
     def access_dr_multi(self, items: list[tuple[int, object, int, int]], read: bool,
-                        end: Tap) -> list[int]:
+                        end: Tap, ctx: Ctx = None) -> list[int]:
         """One DR scan through several TAPs.  items = (pos, wanted IR, length, tdi);
         returns the captured bits of each item."""
         by_pos = {}
@@ -215,20 +250,86 @@ class ChainController:
             else:
                 total += self._dr_pad(q)
         tdo = self.e.shift_dr(tdi_all, total, read, end=end) or 0
+        for pos, _, length, tdi in items:
+            self._note_overlay(pos, length, tdi, end, ctx)
         return [(tdo >> offs[pos]) & mask(length) for pos, _, length, _ in items]
 
-    # ------------------------------------------------------------ whole chain
-    def raw_ir(self, length: int, tdi: int, read: bool) -> int:
-        self.hw_ir = [None] * len(self.devices)
-        return self.e.shift_ir(tdi, length, read, end=Tap.UPDATE_IR) or 0
+    # ------------------------------------------------------------ overlay tracking
+    def _note_overlay(self, pos: int, length: int | None, tdi: int, end: Tap,
+                      ctx: Ctx) -> None:
+        """Record a DR scan through TAP pos; it changes the overlay register if
+        that TAP holds its overlay instruction and the scan reaches Update-DR."""
+        oir = self.overlay_ir.get(pos)
+        if oir is None or self.hw_ir[pos] != oir:
+            return
+        c = _ctx_for(ctx, pos)
+        if length is None or end != Tap.UPDATE_DR:
+            self.hw_overlay[pos] = None          # unknown / not committed yet
+            return
+        val = (length, tdi & mask(length))
+        self.hw_overlay[pos] = val
+        if c is not None:
+            c.overlay[pos] = val
 
-    def raw_dr(self, length: int, tdi: int, read: bool, end: Tap) -> int:
-        return self.e.shift_dr(tdi, length, read, end=end) or 0
+    def restore(self, ctx: Context, pos: int | None) -> None:
+        """Re-establish the overlay and IR values an open last left (AJI lock
+        semantics).  pos=None restores a whole-chain open."""
+        if not self.devices:
+            return
+        targets = range(len(self.devices)) if pos is None else [pos]
+        touched = False
+        for q in targets:
+            ov, oir = ctx.overlay.get(q), self.overlay_ir.get(q)
+            if ov is not None and oir is not None and self.hw_overlay[q] != ov:
+                log.debug("restore: tap %d overlay <- %d bits 0x%X", q, ov[0], ov[1])
+                self.access_ir_multi({q: oir})
+                self.access_dr_multi([(q, oir, ov[0], ov[1])], False, Tap.UPDATE_DR)
+                touched = True
+        want = {q: ctx.ir[q] for q in targets if q in ctx.ir}
+        if want and (touched or any(self.hw_ir[q] != i for q, i in want.items())):
+            log.debug("restore: IR %s", {q: hex(i) for q, i in want.items()})
+            self.access_ir_multi(want)
+
+    # ------------------------------------------------------------ whole chain
+    def raw_ir(self, length: int, tdi: int, read: bool, ctx: Context | None = None) -> int:
+        tdo = self.e.shift_ir(tdi, length, read, end=Tap.UPDATE_IR) or 0
+        try:
+            offs = self._ir_layout()
+        except ChainError:
+            offs = None
+        if offs is not None and length == sum(d.irlen for d in self.devices):
+            self.hw_ir = [(tdi >> o) & mask(d.irlen) for o, d in zip(offs, self.devices)]
+            if ctx is not None:
+                ctx.ir = dict(enumerate(self.hw_ir))            # type: ignore[arg-type]
+        else:
+            self.hw_ir = [None] * len(self.devices)
+            if ctx is not None:
+                ctx.ir = {}
+        return tdo
+
+    def raw_dr(self, length: int, tdi: int, read: bool, end: Tap,
+               ctx: Context | None = None) -> int:
+        tdo = self.e.shift_dr(tdi, length, read, end=end) or 0
+        if self.overlay_ir:
+            # Split the scan per TAP: at most one TAP (one holding its overlay
+            # instruction) may have a DR length we do not know.
+            lens = [None if self.hw_ir[q] == self.overlay_ir.get(q) else self._dr_pad(q)
+                    for q in range(len(self.devices))]
+            unknown = [q for q, n in enumerate(lens) if n is None]
+            if len(unknown) == 1:
+                lens[unknown[0]] = length - sum(n for n in lens if n is not None)
+            off = 0
+            for q, n in enumerate(lens):
+                ok = n is not None and n > 0 and len(unknown) <= 1
+                self._note_overlay(q, n if ok else None, (tdi >> off) if ok else 0, end, ctx)
+                off += n or 0
+        return tdo
 
     def any_sequence(self, n: int, tdi: int, tms: int, read: bool) -> int:
         tdo, shifted_ir = self.e.raw(tms, tdi, n, read)
         if shifted_ir:
             self.hw_ir = [None] * len(self.devices)
+        self.hw_overlay = [None] * len(self.devices)    # cannot tell what was shifted
         if self.e.state == Tap.TEST_LOGIC_RESET:
             self.hw_ir = [IDCODE] * len(self.devices)
         return tdo or 0
@@ -239,6 +340,7 @@ class ChainController:
     def test_logic_reset(self) -> None:
         self.e.reset()
         self.hw_ir = [IDCODE] * len(self.devices)
+        self.hw_overlay = [None] * len(self.devices)
 
     def delay_us(self, us: int) -> None:
         self.e.sleep_us(us)
@@ -251,3 +353,4 @@ class ChainController:
         self.e.reset()
         self.e.flush()
         self.hw_ir = [IDCODE] * len(self.devices)
+        self.hw_overlay = [None] * len(self.devices)

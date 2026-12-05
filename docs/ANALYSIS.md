@@ -245,6 +245,45 @@ Findings:
   PULSE_NCONFIG (IR 0x001) through the server, which reboots the FPGA from flash.
   With a correctly generated JIC the design started from flash.
 
+### More tools, server modes and multiple clients (Quartus 25.1, `bringup.sof` with Nios V)
+
+| Test | Result |
+|---|---|
+| Replace Intel's server: service stopped, ours on `0.0.0.0:1309` | Quartus 22.1 and 25.1 list it as the local `USB-Blaster [USB-0]`, with no registration |
+| Remote with password: `jtagconfig --addserver <LAN IP> <pw>` | Right password connects through MD5; wrong one shows "Authentication failure" |
+| In-System Memory Content Editor (`quartus_stp`, over the remote entry) | 3 × 4096×64 memories, full read ~550 ms each; write and readback OK |
+| In-System Sources & Probes (`quartus_stp` API) | 6 instances, live probe values |
+| Nios V: `openocd-cfg-gen` + Intel OpenOCD (`aji_client` driver) | Attach, halt, registers, memory, step, resume |
+| Nios V: GDB (`riscv32-unknown-elf-gdb`) through OpenOCD | Hardware breakpoint, step, 64 KB RAM dump, detach |
+| Concurrent: OpenOCD+GDB, System Console loop and `quartus_stp` loop | All complete; OpenOCD reports no errors (after the overlay fix below) |
+| Kill `quartus_pgm` / System Console / OpenOCD mid-operation | Locks released, next client works (see the note on long scans) |
+
+Findings:
+* **Overlay restore (bug found and fixed).** With several clients interleaving, OpenOCD
+  read garbage from the Nios V debug module (`dmstatus=0x0`). The AJI lock contract
+  (aji.h, `aji_lock`) says the IR **and the overlay register** (the SLD hub's node select,
+  written through USER1) are restored to what the open last left. The server now keeps a
+  per-open `Context` (IR + overlay value) and per-TAP hardware state. It decodes whole-chain
+  raw scans per TAP, and on LOCK_DEVICE / UNLOCK_LOCK_DEVICE it re-shifts the overlay and IR
+  if another client changed them. The overlay instruction comes from claims with the
+  OVERLAY bit (`0x300`/`0x00E`), with USER1 as the default for possible-hub devices.
+  Covered by `tests/test_sim.py::test_overlay_restored_between_clients`.
+* **"The modifiable node at index N had been accessed by another program"** (Quartus memory
+  editor, error 261020) appears after System Console has touched the memory-editor nodes.
+  It happens even when System Console has already exited and `quartus_stp` is a fresh
+  process, so the marker evidently lives in the debug nodes themselves. It is Quartus
+  detecting another tool, not the server losing data: the data read back is correct.
+* **Clients claim per node.** System Console opens each SLD node with node-specific
+  OVERLAY claims (shared and exclusive, 16-bit node+vIR values). Quartus' memory editor and
+  ISSP use weak claims on everything. Claims are still not enforced (open item 3).
+* **Killing a client during a long scan:** the server finishes the operation it is
+  executing before it notices the disconnect. For a SOF load that is the rest of the
+  bitstream (~12 s), during which other clients wait for the lock. See open item 4.
+* **GDB under contention** needs `set remotetimeout 60` (the default is 2 s). When GDB times out
+  and cannot detach, it may kill the target, and OpenOCD then resets the Nios V.
+* Quartus did not try to start its own server while ours held port 1309 (service set to
+  Manual and stopped).
+
 ---
 
 ## 5. Risks and open items (in priority order)
@@ -257,10 +296,13 @@ Findings:
 2. **`flags=0` preserve semantics** (ACCESS_DR with partial write): currently zero-filled, with a warning.
    An exact implementation needs per-bit read→write round trips, or a capture-then-rewrite
    scheme. Check which Quartus tools actually use `flags=0` with partial windows.
-3. **Claims** (`AJI_CLAIM_*`) are recorded but not enforced across opens.
+3. **Claims** (`AJI_CLAIM_*`) are recorded but not enforced across opens. Their overlay
+   bits *are* used, to know which IR selects the overlay register. Enforcing them means
+   exclusive/shared/weak arbitration, checked on every access for weak claims, with
+   `AJI_INSTRUCTION_CLAIMED` returned on conflicts.
 4. **Large streaming DR** (bitstream programming via `AJI_PACK_STREAM`): the whole
-   write buffer is collected before the scan runs. It should execute incrementally and
-   send `PROGRESS` notifications on mux 1. Programming throughput is bounded by
+   write buffer is collected before the scan runs. It should execute incrementally,
+   send `PROGRESS` notifications on mux 1, and stop when the client disconnects. Programming throughput is bounded by
    Python + USB-Blaster v1 (~6 Mbit/s raw byte-shift, much less with read-back).
 5. **Error-batch semantics:** the skip-after-error behaviour is inferred from the client.
    Confirm it with a packet capture against a real jtagd (look at the `-vv` trace format).

@@ -10,7 +10,12 @@ a USB-Blaster clone and a Cyclone V (5CEFA9). The following work:
 - SOF loading;
 - JIC programming and verification through Quartus' Serial Flash Loader;
 - System Console, using In-System Sources & Probes;
-- SignalTap capture.
+- SignalTap capture;
+- In-System Memory Content Editor;
+- Nios V debugging (Intel OpenOCD + GDB);
+- several tools at once;
+- running as the local server on port 1309;
+- remote access with MD5 password authentication.
 
 See `docs/ANALYSIS.md` for the protocol write-up, design, hardware results and open items.
 

@@ -12,11 +12,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from .chain import ChainController, ChainError
+from .chain import ChainController, ChainError, Context
 from .jtag.engine import mask
 from .jtag.tap import Tap
 from .link import Link
-from .protocol import (AUTH_MD5, AUTH_NONE, PROTOCOL_VERSION, SERVER_ALLOW_REMOTE, SIGNATURE,
+from .protocol import (AUTH_MD5, AUTH_NONE, CLAIM_OVERLAY_BIT, PROTOCOL_VERSION, SERVER_ALLOW_REMOTE, SIGNATURE,
                        ChainType, Cmd, DrFlags, Err, Feature, ProtocolError, Reader,
                        RtiFlags, Writer)
 
@@ -43,7 +43,14 @@ class OpenHandle:
     position: int | None                  # None = OPEN_ENTIRE_CHAIN
     app: str
     claims: list[tuple[int, int, int]] = field(default_factory=list)
-    last_ir: int | None = None
+    ctx: Context = field(default_factory=Context)   # IR / overlay values to restore on lock
+
+    @property
+    def last_ir(self) -> int | None:
+        return None if self.position is None else self.ctx.ir.get(self.position)
+
+    def tap_ctx(self) -> dict[int, Context]:
+        return {} if self.position is None else {self.position: self.ctx}
 
 
 class HwChain:
@@ -81,6 +88,17 @@ class HwChain:
         return o is session or (isinstance(o, OpenHandle) and o.session is session)
 
     async def acquire(self, who: object, timeout_ms: int) -> int:
+        err = await self._acquire(who, timeout_ms)
+        if err == Err.NO_ERROR:
+            await self.restore_for(who)
+        return err
+
+    async def restore_for(self, who: object) -> None:
+        """AJI lock semantics: a device open finds its IR / overlay as it left them."""
+        if isinstance(who, OpenHandle) and self.tag:
+            await self.run(self.ctrl.restore, who.ctx, who.position)
+
+    async def _acquire(self, who: object, timeout_ms: int) -> int:
         async with self.cond:
             if self.owner is who:
                 return Err.LOCKED
@@ -108,7 +126,8 @@ class HwChain:
             if self.owner is not frm:
                 return Err.NOT_LOCKED
             self.owner = to
-            return Err.NO_ERROR
+        await self.restore_for(to)
+        return Err.NO_ERROR
 
 
 class ServerState:
@@ -506,6 +525,9 @@ class Session:
         # AJI_CHAINS_CLAIMED).  For now every open is granted.
         op = OpenHandle(self.state.new_open_id(), self, chain, pos, app, claims)
         self.state.opens[op.id] = op
+        for ctype, _, value in claims:
+            if ctype & 0x2FF == CLAIM_OVERLAY_BIT:          # IR resource with OVERLAY bit
+                chain.ctrl.overlay_ir[pos] = value & 0xFFFFFFFF
         log.info("OPEN_DEVICE tap %d by '%s' -> 0x%X, claims %s", pos, app, op.id,
                  [(hex(t), ln, hex(v)) for t, ln, v in claims])
         w.int(op.id)
@@ -553,8 +575,7 @@ class Session:
         if op.position is None:
             return Err.INVALID_PARAMETER
         log.debug("ACCESS_IR tap %d <- 0x%03X", op.position, instr)
-        cap = await op.chain.run(op.chain.ctrl.access_ir, op.position, instr)
-        op.last_ir = instr
+        cap = await op.chain.run(op.chain.ctrl.access_ir, op.position, instr, op.tap_ctx())
         w.int(cap)
         return Err.NO_ERROR
 
@@ -583,9 +604,9 @@ class Session:
         if len(instrs) != n:
             return Err.INVALID_PARAMETER
         log.debug("ACCESS_IR_MULTIPLE %s", {p: hex(i) for p, i in instrs.items()})
-        cap = await ops[0].chain.run(ops[0].chain.ctrl.access_ir_multi, instrs)
-        for op, (_, instr) in zip(ops, pairs):
-            op.last_ir = instr
+        ctxs = {op.position: op.ctx for op in ops}
+        cap = await ops[0].chain.run(ops[0].chain.ctrl.access_ir_multi, instrs, ctxs)
+        for op in ops:
             w.int(cap[op.position])
         return Err.NO_ERROR
 
@@ -611,7 +632,8 @@ class Session:
                 for op, it, wd in zip(ops, items, wdata)]
         read = any(it[5] for it in items)
         ctrl = ops[0].chain.ctrl
-        tdos = await ops[0].chain.run(ctrl.access_dr_multi, scan, read, end)
+        ctxs = {op.position: op.ctx for op in ops}
+        tdos = await ops[0].chain.run(ctrl.access_dr_multi, scan, read, end, ctxs)
         out = bytearray()
         for it, tdo in zip(items, tdos):
             if it[5]:
@@ -631,7 +653,7 @@ class Session:
         read = bool(flags & 1)
         self.shapes[("IR_FIFO", flags, length, hex(int.from_bytes(data, "little")))] += 1
         tdo = await op.chain.run(op.chain.ctrl.raw_ir, length,
-                                 int.from_bytes(data, "little"), read)
+                                 int.from_bytes(data, "little"), read, op.ctx)
         if read:
             self.link.send_fifo(0, tdo.to_bytes(nbytes(length), "little"))
         return Err.NO_ERROR
@@ -659,9 +681,9 @@ class Session:
             for i in range(batch):
                 tdi = (int.from_bytes(data[i * wb:(i + 1) * wb], "little") & mask(wlen)) << woff
                 if pos is None:
-                    tdo = ctrl.raw_dr(length, tdi, rlen > 0, end)
+                    tdo = ctrl.raw_dr(length, tdi, rlen > 0, end, op.ctx)
                 else:
-                    tdo = ctrl.access_dr(pos, ir, length, tdi, rlen > 0, end)
+                    tdo = ctrl.access_dr(pos, ir, length, tdi, rlen > 0, end, op.tap_ctx())
                 if rlen:
                     out += ((tdo >> roff) & mask(rlen)).to_bytes(rb, "little")
             return bytes(out)

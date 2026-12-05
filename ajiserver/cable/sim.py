@@ -20,7 +20,15 @@ class SimDevice:
         self.bypass_op = (1 << irlen) - 1
         # opcode -> [length, value]; Altera USER0=0x00C, USER1=0x00E
         self.regs = {op: [ln, 0] for op, ln in (user_regs or {0x00C: 32, 0x00E: 32}).items()}
+        # Optional SLD-hub model: the USER1 (0x00E) register is the overlay, and the
+        # USER0 (0x00C) register seen depends on the overlay value (node select).
+        self.hub_nodes: dict[int, list[int]] | None = None
         self.reset()
+
+    def _reg(self) -> list[int] | None:
+        if self.hub_nodes is not None and self.ir == 0x00C:
+            return self.hub_nodes.setdefault(self.regs[0x00E][1], [32, 0])
+        return self.regs.get(self.ir)
 
     def reset(self) -> None:
         self.ir = self.idcode_op if self.idcode is not None else self.bypass_op
@@ -31,14 +39,15 @@ class SimDevice:
     def capture_dr(self) -> None:
         if self.ir == self.idcode_op and self.idcode is not None:
             self.dr_len, self.dr_sr = 32, self.idcode
-        elif self.ir in self.regs:
-            self.dr_len, self.dr_sr = self.regs[self.ir]
+        elif self._reg() is not None:
+            self.dr_len, self.dr_sr = self._reg()
         else:
             self.dr_len, self.dr_sr = 1, 0          # BYPASS captures 0
 
     def update_dr(self) -> None:
-        if self.ir in self.regs:
-            self.regs[self.ir][1] = self.dr_sr
+        reg = self._reg()
+        if reg is not None:
+            reg[1] = self.dr_sr
 
 
 class SimChain:
