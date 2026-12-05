@@ -187,7 +187,7 @@ Locks (`LOCK_CHAIN`/`LOCK_DEVICE`, with timeouts) serialize clients on a chain.
 
 ---
 
-## 4a. Hardware results (Quartus 22.1std, USB-Blaster clone, Cyclone V 5CEFA9, 2026-12-05)
+## 4a. Hardware results (Quartus 22.1std and 25.1std, USB-Blaster clone, Cyclone V 5CEFA9, 2026-12-05)
 
 Setup: the Altera JTAG Server service was left running on 1309 (no admin rights).
 Ours ran on `--port 13090 --password test123` and was added with
@@ -200,6 +200,16 @@ Ours ran on `--port 13090 --password test123` and was added with
 | `quartus_pgm -o "p;blinky.sof@1"` | OK, design runs | ~20 s |
 | `pvi;…jic@1` (Serial Flash Loader: erase, program, CRC verify) | OK | 4 min 16 s |
 | `v;…jic@1` | OK, 3 of 3 runs | ~30 s |
+
+Quartus 25.1std Lite, same server and code (no changes were needed), with a test design that
+has an ISSP instance and a SignalTap instance:
+
+| Operation | Result |
+|---|---|
+| `jtagconfig -n` | design hash, `Source/Probe #0`, `Signal Tap #0` |
+| SOF load, JIC `pvi` (SFL: erase, program, CRC verify) | OK (JIC 4 min 39 s) |
+| System Console `issp` service: read probes, write source | OK, values confirmed on the LEDs and by readback |
+| SignalTap: `quartus_stp` `run` + `export_data_log` | OK: trigger, captured edges and counter values all correct |
 
 Findings:
 * **Commands beyond v13 that Quartus 22.1 sends** (missing from libaji_client's
@@ -223,10 +233,17 @@ Findings:
   * The budget is now a hard cap (`--read-budget`, default 192). A read error purges the
     cable and resets the TAP so later operations stay in sync.
   * `tools/hwtest.py` is a BYPASS-loopback stress test to measure another adapter.
-* **Reconfiguration after JIC:** Quartus' `i` step sends no PULSE_NCONFIG for this flow, so
-  the FPGA keeps running the SFL image. Loading PULSE_NCONFIG (IR 0x001) through the
-  server did reconfigure the FPGA: the SFL design disappeared. The board then did not come
-  up from flash, which is suspected to be a JIC generation issue.
+* **System Console and SignalTap** use the same mechanism as SFL (`OPEN_ENTIRE_CHAIN` / SLD
+  hub, USER0/USER1 scans), so they needed nothing beyond what programming already used.
+  The only commands logged as unimplemented were still `0x88` and `GET_PARAMETER_BLOCK`.
+* **Quartus' JIC operations:** in `pvi`, `i` means "configure the FPGA with the JIC's
+  flash-loader (SFL) image first". It does *not* reboot the FPGA from flash afterwards.
+  With `pv` alone, Quartus expects the SFL to be loaded already and fails with "Flash Loader
+  IP not loaded".
+* **Reconfiguration after JIC:** Quartus never loads PULSE_NCONFIG, so the FPGA keeps
+  running the SFL image until a power cycle or an nCONFIG pulse. `tools/reconfig.py` loads
+  PULSE_NCONFIG (IR 0x001) through the server, which reboots the FPGA from flash.
+  With a correctly generated JIC the design started from flash.
 
 ---
 
@@ -234,7 +251,8 @@ Findings:
 
 1. **Newer Quartus clients:** libaji_client is v13 (Quartus 17.0). The server advertises 13
    and newer clients negotiate down, but Quartus 22.1 still sends 0xC6/0xC8 (now
-   implemented) and 0x88 (not implemented); see 4a. SignalTap and System Console are still untested.
+   implemented) and 0x88 (not implemented); see 4a. SignalTap, System Console
+   and Quartus 25.1 work. Virtual JTAG and Nios debug are not tested yet.
    `tools/aji_client.py` can also be pointed at a real jtagd for side-by-side comparison.
 2. **`flags=0` preserve semantics** (ACCESS_DR with partial write): currently zero-filled, with a warning.
    An exact implementation needs per-bit read→write round trips, or a capture-then-rewrite

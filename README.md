@@ -4,14 +4,15 @@ A Python replacement for Quartus' `jtagserver`/`jtagd` that drives a USB-Blaster
 Clients built on `intel/libaji_client`, and Quartus itself, connect to it over TCP
 (port 1309 by default).
 
-**Status: early, but working on real hardware.** Tested with Quartus 22.1std, a USB-Blaster
-clone and a Cyclone V (5CEFA9). The following work:
+**Status: early, but working on real hardware.** Tested with Quartus 22.1std and 25.1std,
+a USB-Blaster clone and a Cyclone V (5CEFA9). The following work:
 - `jtagconfig -n`, including the SLD hub nodes;
 - SOF loading;
-- JIC programming and verification through Quartus' Serial Flash Loader.
+- JIC programming and verification through Quartus' Serial Flash Loader;
+- System Console, using In-System Sources & Probes;
+- SignalTap capture.
 
-SignalTap and System Console are not tested yet. See `docs/ANALYSIS.md` for the protocol
-write-up, design, hardware results and open items.
+See `docs/ANALYSIS.md` for the protocol write-up, design, hardware results and open items.
 
 ## Quick start
 
