@@ -428,6 +428,28 @@ The next session then got "47 unexpected bytes" and could not scan the chain.
     write can reach the CPLD after the first one: one resync left the cable out of step in
     2 of 3 forced stalls, two resyncs in none of 7.
 
+### Speculative reads (`--speculate`, off by default; 2026-12-09)
+
+A flash Examine waits for every read before it sends the next, so each read pays the
+server's USB time on top of the round trip. The reads are predictable: 400 sampled
+read-outs carried `0xC0` (the read command) plus a 24-bit flash address shifted
+MSB-first, +256 per read. Bit-reversed over the scan length, that is an ordinary
+arithmetic progression.
+
+With `--speculate`, after each read (batch 1, with TDO), the server checks whether the last
+three reads have the same fields and data in an arithmetic progression (as-is or
+bit-reversed). If so, it runs the predicted next read right away. If the client then sends
+exactly that, through the same open, with the chain still locked by it and untouched
+(`HwChain.seq`; flushes don't count), the reply comes from the stored result. Otherwise
+it is a miss. **A miss has already run one extra scan on the hardware, which cannot be
+undone.** For the flash loader that is an extra read, but in general it is not safe,
+so the option is off by default. Each session logs its hits and misses.
+
+Measured (budget 320, 1 ms latency timer, over the VPN): Examine 11:45 → 10:37 min
+(10.8 → 9.7 ms per read), 65,558 hits and 3 misses (during setup), and the read-out
+is byte-identical to one without speculation. Only the server's time can be hidden,
+not the round trip, so the gain over a LAN would be larger.
+
 ### Progress during configuration: streamed writes (2026-12-09)
 
 The programmer GUI showed no percentage while it configured the FPGA (e.g. loading the

@@ -49,6 +49,11 @@ speeds up long readbacks, not programming or verifying. `--usb-latency` sets the
 latency timer (default 1 ms, the minimum). Every readback waits for it once, so 1 ms
 roughly halves the USB time of a readback compared to 2 ms.
 
+`--speculate` (off by default) runs a read early when it can predict it, e.g. the
+65,536 reads of a flash Examine, and answers from the result if the client then
+asks for exactly that. It saves the server's USB time per read (~10% over a VPN,
+more on a LAN). A wrong guess has already run one extra scan on the hardware.
+
 Each cable becomes its own chain (chain id 1, 2, ...) named `USB-n` by its position in
 `--list`. The list is ordered by physical USB location, so a cable keeps its name as long as
 it stays in the same socket. Select cables by location rather than serial: serials are not

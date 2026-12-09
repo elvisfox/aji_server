@@ -103,11 +103,16 @@ class HwChain:
         self.tag = 0                        # 0 = never scanned
         self.params: dict[str, int] = {"JtagClock": 6_000_000}
         self.dead = False                   # cable removed (hot-unplug)
+        self.seq = 0                        # runs started (speculation checks it)
         self.on_error = None                # called after a hardware error (hot-plug check)
 
-    async def run(self, fn, *args):
+    async def run(self, fn, *args, touches: bool = True):
+        """Run fn on the chain's thread.  touches=False: does not change what the
+        hardware holds (e.g. a flush), so it does not void a speculative read."""
         if self.dead:
             raise ChainError(Err.BAD_HARDWARE, "cable removed")
+        if touches:
+            self.seq += 1
         loop = asyncio.get_running_loop()
         try:
             return await loop.run_in_executor(self.executor, functools.partial(fn, *args))
@@ -182,9 +187,12 @@ class HwChain:
 
 
 class ServerState:
-    def __init__(self, chains: list[HwChain], password: str | None = None) -> None:
+    def __init__(self, chains: list[HwChain], password: str | None = None,
+                 speculate: bool = False) -> None:
         self.chains: dict[int, HwChain] = {}
         self.password = password
+        self.speculate = speculate          # speculative read look-ahead (--speculate)
+        self.spec_hits = self.spec_misses = 0   # totals over all sessions
         self.opens: dict[int, OpenHandle] = {}
         self._next_open = FIRST_OPEN_ID
         self._next_tag = 1
@@ -247,6 +255,11 @@ class Session:
         self.err_extra = b""
         self.contexts: dict[HwChain, Context] = {}     # per chain, shared by our opens
         self.shapes: collections.Counter = collections.Counter()   # scan shapes, logged at exit
+        # Speculative look-ahead (--speculate): recent read requests, the scan run
+        # ahead of time (key, data, future, expected chain.seq, open), hits/misses.
+        self.spec_hist: collections.deque = collections.deque(maxlen=3)
+        self.spec: tuple | None = None
+        self.spec_hits = self.spec_misses = 0
         self.handlers = {
             Cmd.USE_PROTOCOL_VERSION: self.h_use_protocol_version,
             Cmd.GET_VERSION_INFO: self.h_get_version_info,
@@ -371,7 +384,7 @@ class Session:
                 skipping = True
         for chain in self._touched:
             try:
-                await chain.run(chain.ctrl.flush)
+                await chain.run(chain.ctrl.flush, touches=False)
             except ChainError:
                 pass
         self._touched.clear()
@@ -413,8 +426,9 @@ class Session:
             w.begin_block(Cmd.PROGRESS)
             w.int(op.progress_bits & 0xFFFFFFFF)
             self.link.send_notify(w.getvalue())
-            log.debug("PROGRESS %d bits (FIFO %d bytes, socket %d bytes)", op.progress_bits,
-                      len(self.link.fifo(0).buf), self.link.socket_backlog())
+            if log.isEnabledFor(logging.DEBUG):
+                log.debug("PROGRESS %d bits (FIFO %d bytes, socket %d bytes)", op.progress_bits,
+                          len(self.link.fifo(0).buf), self.link.socket_backlog())
 
     async def fifo_read(self, index: int, n: int) -> bytes:
         """Read a command's FIFO payload, refusing impossible sizes up front."""
@@ -450,6 +464,9 @@ class Session:
             await self.fifo_read(f1, nbytes(n))
 
     async def cleanup(self) -> None:
+        if self.spec_hits or self.spec_misses:
+            log.info("speculative reads this session: %d hits, %d misses",
+                     self.spec_hits, self.spec_misses)
         if self.shapes:
             log.info("scan shapes this session (count, shape):\n%s", "\n".join(
                 f"  {n:8d}  {k}" for k, n in self.shapes.most_common(40)))
@@ -967,8 +984,7 @@ class Session:
     async def h_access_dr(self, rd: Reader, w: Writer) -> int:
         open_id, length, flags, woff, wlen, roff, rlen = (rd.int() for _ in range(7))
         batch = rd.int() if rd.remaining() >= 4 else 1
-        wb, rb = nbytes(wlen), nbytes(rlen)
-        data = await self.fifo_read(0, wb * batch) if wlen else b""
+        data = await self.fifo_read(0, nbytes(wlen) * batch) if wlen else b""
         op = self.open(open_id)
         if length == 0 or batch == 0 or woff + wlen > length or roff + rlen > length:
             return Err.INVALID_PARAMETER
@@ -977,11 +993,28 @@ class Session:
             # which the USB-Blaster cannot do in one pass.  TODO: exact mode.
             log.warning("ACCESS_DR with preserve semantics: filling unwritten bits with 0")
             self._warned_preserve = True
+        self.shapes[("DR", "chain" if op.position is None else op.position, length, hex(flags),
+                     woff, wlen, roff, rlen, batch)] += 1
+        key = (open_id, length, flags, woff, wlen, roff, rlen, batch)
+        out = await self._spec_take(op, key, data)
+        if out is None:
+            out = await op.chain.run(self._dr_job(op, *key[1:], data))
+        if rlen:
+            self.link.send_fifo(0, out)
+        self.progress(op, wlen * batch)
+        if self.version >= 11:
+            w.int(self.state.timestamp())
+        if self.state.speculate:
+            self._spec_launch(op, key, data)
+        return Err.NO_ERROR
+
+    def _dr_job(self, op: OpenHandle, length: int, flags: int, woff: int, wlen: int,
+                roff: int, rlen: int, batch: int, data: bytes):
+        """The hardware part of an ACCESS_DR, to run on the chain's thread."""
         end = Tap.PAUSE_DR if flags & DrFlags.END_PAUSE_DR else Tap.UPDATE_DR
         ctrl, pos, ir = op.chain.ctrl, op.position, op.last_ir
         view = self._claim_view(op.chain)
-        self.shapes[("DR", "chain" if pos is None else pos, length, hex(flags),
-                     woff, wlen, roff, rlen, batch)] += 1
+        wb, rb = nbytes(wlen), nbytes(rlen)
 
         def work() -> bytes:
             out = bytearray()
@@ -1001,14 +1034,71 @@ class Session:
                 if rlen:
                     out += ((tdo >> roff) & mask(rlen)).to_bytes(rb, "little")
             return bytes(out)
+        return work
 
-        out = await op.chain.run(work)
-        if rlen:
-            self.link.send_fifo(0, out)
-        self.progress(op, wlen * batch)
-        if self.version >= 11:
-            w.int(self.state.timestamp())
-        return Err.NO_ERROR
+    # ------------------------------------------------------------ speculative reads
+    # Clients wait for each read before sending the next (Quartus reads a flash as
+    # 65,536 ACCESS_DR of 2108 bits), so every read pays the server's USB time on
+    # top of the network round trip.  With --speculate, once three reads of the
+    # same shape carry data in an arithmetic progression (as-is or bit-reversed:
+    # the flash loader's read command holds an MSB-first address that grows by
+    # 256), the predicted next read is run right after replying.  If the client
+    # then sends exactly that, and nothing else touched the chain, the reply comes
+    # from the result.  A wrong guess has already run one extra scan on the
+    # hardware, which cannot be undone: hence off by default.
+
+    @staticmethod
+    def _spec_predict(hist, nbits: int) -> int | None:
+        if len(hist) < 3 or len({k for k, _ in hist}) != 1:
+            return None
+        a, b, c = (d for _, d in hist)
+        if c - b == b - a:
+            nxt = 2 * c - b
+            return nxt if 0 <= nxt < (1 << nbits) else None
+
+        def rev(x: int) -> int:
+            return int(format(x, f"0{nbits}b")[::-1], 2)
+        ra, rb_, rc = rev(a), rev(b), rev(c)
+        if rc - rb_ == rb_ - ra:
+            nxt = 2 * rc - rb_
+            return rev(nxt) if 0 <= nxt < (1 << nbits) else None
+        return None
+
+    def _spec_launch(self, op: OpenHandle, key: tuple, data: bytes) -> None:
+        _, length, flags, woff, wlen, roff, rlen, batch = key
+        if batch != 1 or not rlen or not wlen or op.chain.owner is not op or op.chain.dead:
+            self.spec_hist.clear()
+            return
+        self.spec_hist.append((key, int.from_bytes(data, "little") & mask(wlen)))
+        pred = self._spec_predict(self.spec_hist, wlen)
+        if pred is None:
+            return
+        pdata = pred.to_bytes(nbytes(wlen), "little")
+        fut = asyncio.ensure_future(op.chain.run(self._dr_job(op, *key[1:], pdata)))
+        fut.add_done_callback(lambda f: f.cancelled() or f.exception())  # no "never retrieved"
+        self.spec = (key, pdata, fut, op.chain.seq + 1, op)
+
+    async def _spec_take(self, op: OpenHandle, key: tuple, data: bytes) -> bytes | None:
+        """The speculative result for this request, or None (run it for real)."""
+        if self.spec is None:
+            return None
+        skey, sdata, fut, seq, sop = self.spec
+        self.spec = None
+        try:
+            out = await fut
+        except Exception:                       # noqa: BLE001 - run the real one instead
+            out = None
+        if (out is not None and skey == key and sdata == data and sop is op
+                and op.chain.seq == seq and op.chain.owner is op):
+            self.spec_hits += 1
+            self.state.spec_hits += 1
+            return out
+        self.spec_misses += 1
+        self.state.spec_misses += 1
+        self.spec_hist.clear()
+        if self.spec_misses == 1:
+            log.info("speculative read mispredicted (an extra scan ran on the hardware)")
+        return None
 
     async def h_any_sequence(self, rd: Reader, w: Writer) -> int:
         open_id, n, want_tdo = rd.int(), rd.int(), rd.int()

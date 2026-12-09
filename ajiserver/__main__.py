@@ -60,7 +60,7 @@ def blaster_manager(args: argparse.Namespace, state: ServerState) -> CableManage
 
 
 async def amain(args: argparse.Namespace) -> None:
-    state = ServerState([], password=args.password)
+    state = ServerState([], password=args.password, speculate=args.speculate)
     mgr = None
     try:
         if args.cable == "sim":
@@ -74,6 +74,8 @@ async def amain(args: argparse.Namespace) -> None:
                 if args.no_hotplug:
                     sys.exit("no USB-Blaster could be opened")
                 log.warning("no USB-Blaster yet; waiting for one to be plugged in")
+            if args.speculate:
+                log.warning("speculative reads on: a wrong guess runs an extra scan")
             if not args.no_hotplug:
                 asyncio.create_task(mgr.run(args.poll))
                 log.info("hot-plug on: checking for cables every %.1f s", args.poll)
@@ -113,6 +115,10 @@ def main() -> None:
     p.add_argument("--usb-latency", type=int, default=1, metavar="MS",
                    help="FTDI latency timer in ms, 1..255 (default %(default)s; higher only "
                         "slows readbacks, try it if an adapter misbehaves)")
+    p.add_argument("--speculate", action="store_true",
+                   help="speculative read look-ahead: run the predicted next read early "
+                        "(e.g. a flash read-out). A wrong guess runs one extra scan on the "
+                        "hardware. Off by default")
     p.add_argument("--sim-chain", action="append", metavar="SPEC",
                    help="simulated TAPs, position 0 (nearest TDO) first; repeat for "
                         f"several simulated cables (default {DEFAULT_SIM_CHAIN})")

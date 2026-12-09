@@ -121,7 +121,7 @@ class Link:
         sock = self.w.get_extra_info("socket")
         try:
             return struct.unpack("i", fcntl.ioctl(sock.fileno(), termios.FIONREAD, b"\0\0\0\0"))[0]
-        except (OSError, AttributeError):
+        except (OSError, AttributeError, ValueError):        # closed socket
             return -1
 
     def send_notify(self, data: bytes) -> None:

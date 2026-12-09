@@ -93,7 +93,7 @@ class ServerThread:
     """Server on a random port.  One simulated cable per spec (chain ids 1, 2, ...);
     self.ctrl / self.sim are the first one's."""
 
-    def __init__(self, spec: str = SPEC, *more_specs: str) -> None:
+    def __init__(self, spec: str = SPEC, *more_specs: str, speculate: bool = False) -> None:
         self.ctrls, self.sims = [], []
         for sp in (spec, *more_specs):
             ctrl, sim = make_ctrl(sp)
@@ -107,7 +107,8 @@ class ServerThread:
         def run() -> None:
             asyncio.set_event_loop(self.loop)
             state = self.state = ServerState([HwChain(i + 1, c, port=f"SIM-{i}")
-                                              for i, c in enumerate(self.ctrls)])
+                                              for i, c in enumerate(self.ctrls)],
+                                             speculate=speculate)
 
             async def start():
                 async def on(r, w):
@@ -802,6 +803,42 @@ def test_streamed_dr_multiple():
         (srv.STREAM_MIN_BYTES, srv.STREAM_CHUNK_BYTES, srv.PROGRESS_INTERVAL_S,
          srv.STREAM_WINDOW_BYTES) = saved
         st.stop()
+
+
+def _examine_like(speculate: bool, addrs: list[int]):
+    """Whole-chain 65-bit write+read scans (64-bit FPGA register + HPS BYPASS) whose
+    data is 0xC0 plus an MSB-first address, as Quartus reads a flash.  The register
+    returns what the previous scan wrote, so a scan run early or twice shows."""
+    st = ServerThread(speculate=speculate)
+    CFG = 0x002
+    st.sim.devices[0].regs[CFG] = [64, 0]
+    try:
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+        c.lock_chain(1)
+        c.read_chain(1)
+        oid = c.transact([(Cmd.OPEN_ENTIRE_CHAIN, [("i", 1), ("i", 0), ("s", "t")])])[0].int()
+        c.unlock_lock(1, oid)
+        c.transact([(Cmd.ACCESS_IR_FIFO, [("i", oid), ("i", 0), ("i", 14)])],
+                   fifo0=(CFG | 0xF << 10).to_bytes(2, "little"))
+        outs = []
+        for a in addrs:
+            tdi = int(format(a, "024b")[::-1], 2) << 8 | 0xC0   # address, MSB first
+            outs.append(c.access_dr(oid, 65, tdi, True))
+        c.s.close()
+        return outs, st.state.spec_hits, st.state.spec_misses
+    finally:
+        st.stop()
+
+
+def test_speculative_reads():
+    addrs = [i * 256 for i in range(20)]
+    plain, _, _ = _examine_like(False, addrs)
+    spec, hits, misses = _examine_like(True, addrs)
+    assert spec == plain                     # same replies, scans in the same order
+    assert hits == len(addrs) - 3 and misses == 0
+    # A break in the pattern: one miss (the guessed scan has run on the hardware).
+    _, hits, misses = _examine_like(True, addrs[:10] + [0x4000])
+    assert misses == 1 and hits == 10 - 3
 
 
 class FakeCable:
