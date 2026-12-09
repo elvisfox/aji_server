@@ -91,8 +91,8 @@ class ServerThread:
 
         def run() -> None:
             asyncio.set_event_loop(self.loop)
-            state = ServerState([HwChain(i + 1, c, port=f"SIM-{i}")
-                                 for i, c in enumerate(self.ctrls)])
+            state = self.state = ServerState([HwChain(i + 1, c, port=f"SIM-{i}")
+                                              for i, c in enumerate(self.ctrls)])
 
             async def start():
                 async def on(r, w):
@@ -112,6 +112,10 @@ class ServerThread:
         self.t = threading.Thread(target=run, daemon=True)
         self.t.start()
         ready.wait(5)
+
+    def call(self, coro_fn, *args):
+        """Run a coroutine on the server's loop and wait for it."""
+        return asyncio.run_coroutine_threadsafe(coro_fn(*args), self.loop).result(10)
 
     def stop(self) -> None:
         self.loop.call_soon_threadsafe(self.loop.stop)
@@ -620,6 +624,155 @@ def test_autoscan_rescans_idle_chain():
         assert st.sim.clocks == clocks
         a.s.close()
         b.s.close()
+    finally:
+        st.stop()
+
+
+class FakeCable:
+    def __init__(self, location: str, address: int, spec: str = SPEC) -> None:
+        self.location, self.address, self.spec = location, address, spec
+        self.closed = False
+
+    def __str__(self) -> str:
+        return f"sim cable at {self.location}"
+
+
+def hotplug_server():
+    """Server with no static chains and a CableManager over a fake cable list."""
+    from ajiserver.hotplug import CableManager
+    st = ServerThread()
+    st.call(_drop_all_chains, st.state)
+    attached: list[FakeCable] = []
+
+    def opener(info: FakeCable):
+        ctrl, sim = make_ctrl(info.spec)
+        orig = ctrl.e.close
+        def close():
+            info.closed = True
+            orig()
+        ctrl.e.close = close
+        info.sim = sim
+        return ctrl.e
+
+    mgr = CableManager(st.state, lambda: list(attached), opener, prefix="SIM")
+    return st, mgr, attached
+
+
+async def _drop_all_chains(state):
+    for c in list(state.chains.values()):
+        await state.remove_chain(c)
+
+
+def _hw(c):
+    return [(h["chain_id"], h["port"]) for h in c.get_hardware()]
+
+
+def test_hotplug_add_remove_and_stable_ids():
+    st, mgr, attached = hotplug_server()
+    try:
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+        assert _hw(c) == []
+        a, b = FakeCable("1-1", 5), FakeCable("1-2", 6, f"{0x02B140DD:#x}")
+        attached += [a, b]
+        st.call(mgr.sync)
+        assert _hw(c) == [(1, "SIM-0"), (2, "SIM-1")]
+
+        c.lock_chain(2)
+        assert [d["idcode"] for d in c.read_chain(2, scan=True)[2]] == [0x02B140DD]
+        oid = c.open_device(2, 0, [(0, 0, USER1)])
+        c.unlock_lock(2, oid)
+        c.access_ir(oid, USER1)
+
+        attached.remove(b)                               # unplug while locked and open
+        st.call(mgr.sync)
+        assert b.closed and _hw(c) == [(1, "SIM-0")]
+        for cmd, code in ((lambda: c.access_ir(oid, USER1), Err.INVALID_OPEN_ID),
+                          (lambda: c.lock_chain(2), Err.INVALID_CHAIN_ID)):
+            try:
+                cmd()
+                raise AssertionError("command on removed cable accepted")
+            except AjiError as e:
+                assert e.code == code, e
+
+        # A cable in a new socket gets a new id (never a stale one) and the free name.
+        d = FakeCable("1-3", 7)
+        attached.append(d)
+        st.call(mgr.sync)
+        assert _hw(c) == [(1, "SIM-0"), (3, "SIM-1")]
+        # The old cable back in its socket: its old id, and the next free name.
+        b.address, b.closed = 8, False
+        attached.append(b)
+        st.call(mgr.sync)
+        assert _hw(c) == [(1, "SIM-0"), (2, "SIM-2"), (3, "SIM-1")]
+        c.lock_chain(2)
+        assert [d["idcode"] for d in c.read_chain(2, scan=True)[2]] == [0x02B140DD]
+        c.unlock_chain(2)
+
+        # Replugged between two polls: same socket, new address -> reopened.
+        first = a.sim
+        a.address = 9
+        st.call(mgr.sync)
+        assert a.sim is not first and _hw(c) == [(1, "SIM-0"), (2, "SIM-2"), (3, "SIM-1")]
+        c.s.close()
+    finally:
+        st.stop()
+
+
+def test_hotplug_unplug_wakes_lock_waiters():
+    st, mgr, attached = hotplug_server()
+    try:
+        cab = FakeCable("1-1", 5)
+        attached.append(cab)
+        st.call(mgr.sync)
+        a = AjiClient("127.0.0.1", st.port, timeout=5)
+        b = AjiClient("127.0.0.1", st.port, timeout=5)
+        a.lock_chain(1)
+        result = []
+
+        def waiter():
+            try:
+                b.lock_chain(1, timeout=0x7FFFFFFF)           # waits forever for a
+                result.append("locked")
+            except AjiError as e:
+                result.append(e.code)
+
+        t = threading.Thread(target=waiter)
+        t.start()
+        t.join(0.3)
+        assert t.is_alive()
+        attached.clear()
+        st.call(mgr.sync)
+        t.join(5)
+        assert result == [Err.BAD_HARDWARE]
+        try:
+            a.unlock_chain(1)
+            raise AssertionError("unlock of a removed chain accepted")
+        except AjiError as e:
+            assert e.code == Err.INVALID_CHAIN_ID
+        assert _hw(a) == []                  # session still fine
+        a.s.close(); b.s.close()
+    finally:
+        st.stop()
+
+
+def test_hotplug_failed_open_is_retried():
+    st, mgr, attached = hotplug_server()
+    try:
+        tries = []
+        real = mgr.opener
+
+        def flaky(info):
+            tries.append(info.location)
+            if len(tries) == 1:
+                raise RuntimeError("not ready")
+            return real(info)
+
+        mgr.opener = flaky
+        attached.append(FakeCable("1-1", 5))
+        st.call(mgr.sync)
+        assert st.state.chains == {}
+        st.call(mgr.sync)
+        assert [c.port for c in st.state.chains.values()] == ["SIM-0"]
     finally:
         st.stop()
 

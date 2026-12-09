@@ -43,6 +43,7 @@ class BlasterInfo:
     serial: str          # "" if unreadable; not unique: clones copy the genuine 91d28408
     product: str
     bcd_device: int
+    address: int = 0     # USB address: changes on every (re)enumeration, i.e. replug
 
     def matches(self, sel: str) -> bool:
         return sel in (self.location, self.serial)
@@ -67,7 +68,7 @@ def find_blasters(vid: int = VID_ALTERA, pid: int = PID_USB_BLASTER) -> list[Bla
             except (usb.core.USBError, ValueError, NotImplementedError):
                 return ""                       # no permission / not bound on Windows
         out.append(BlasterInfo(usb_location(dev), attr("serial_number"), attr("product"),
-                               dev.bcdDevice))
+                               dev.bcdDevice, dev.address))
     return out
 
 

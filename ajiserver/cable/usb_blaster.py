@@ -153,8 +153,8 @@ class UsbBlasterCable:
             self.t.purge()
             time.sleep(0.01)
             self.t.purge()
-        except Exception:                       # noqa: BLE001
-            log.exception("USB-Blaster purge failed")
+        except Exception as e:                  # noqa: BLE001 - e.g. cable unplugged
+            log.warning("USB-Blaster purge failed: %s", e)
 
     def _room(self) -> int:
         """TDO bytes that may still be requested before we have to collect."""

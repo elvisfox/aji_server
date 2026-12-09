@@ -17,6 +17,7 @@ and on macOS (Quartus connecting over the network). The following work:
 - Nios V debugging (Intel OpenOCD + GDB);
 - several tools at once;
 - several USB-Blasters at once (`USB-0`, `USB-1`, ...), each running independently;
+- hot-plug: Blasters plugged in while the server runs are added, unplugged ones removed;
 - running as the local server on port 1309;
 - remote access with MD5 password authentication.
 
@@ -30,6 +31,7 @@ pip install pyusb                      # + bind the USB-Blaster to WinUSB with Z
 python -m ajiserver -v                 # all USB-Blasters on 127.0.0.1:1309 (replaces Quartus' server)
 python -m ajiserver --list             # attached Blasters: USB-n name, USB location, serial
 python -m ajiserver --blaster 1-1.4.2  # serve only some (serial or USB location; repeatable)
+python -m ajiserver --no-hotplug       # only the cables attached at startup
 python -m ajiserver --port 13090 --password X -v    # side by side with Quartus' own server
 jtagconfig --addserver 127.0.0.1:13090 X            # ...and register it with Quartus
 python -m ajiserver --cable sim --port 13090 -v     # no hardware: simulated Blaster + chain
@@ -49,6 +51,12 @@ it stays in the same socket. Select cables by location rather than serial: seria
 unique (`91d28408` is used by genuine Blasters and copied by clones). A cable that fails to
 open is logged and skipped.
 
+Hot-plug is on by default: the server looks for cables every second (`--poll`) and right
+after a USB error. A new cable is added to the hardware list; an unplugged one disappears,
+and its opens and locks are dropped (clients get `INVALID_OPEN_ID` / `BAD_HARDWARE`). Chain
+ids are never reused for another socket; a cable put back into the same socket gets its old
+chain id and, if free, its old `USB-n` name. The server also starts with no cable attached.
+
 ## Layout
 
 - `ajiserver/protocol.py`: wire format.
@@ -57,6 +65,7 @@ open is logged and skipped.
 - `chain.py`: turns per-TAP operations into whole-chain scans.
 - `jtag/`: TAP state machine and engine.
 - `cable/`: USB-Blaster encoder, FT245 USB transport and simulator.
+- `hotplug.py`: adds and removes cables while the server runs.
 - `tools/`: test client and hardware utilities.
 
 ## References

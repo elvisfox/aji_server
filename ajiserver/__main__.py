@@ -1,4 +1,4 @@
-"""python -m ajiserver [--cable usb-blaster|sim] [--blaster SEL ...] [--port 1309] ..."""
+"""python -m ajiserver [--cable usb-blaster|sim] [--blaster SEL ...] [--no-hotplug] ..."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +10,7 @@ from .cable.usb_blaster import READ_BUDGET, UsbBlasterCable
 from .chain import ChainController
 from .jtag.engine import JtagEngine
 from .protocol import DEFAULT_PORT
+from .hotplug import CableManager
 from .server import HwChain, ServerState, serve
 
 log = logging.getLogger("ajiserver")
@@ -23,43 +24,65 @@ def _engine(transport, budget: int) -> JtagEngine:
     return engine
 
 
-def build_engines(args: argparse.Namespace) -> list[tuple[JtagEngine, str, str]]:
-    """Open every selected cable: [(engine, hardware name, port name)].
-    A cable that fails to open is logged and skipped."""
-    out = []
-    if args.cable == "sim":
-        from .cable.sim import SimBlasterTransport, make_sim_chain
-        for i, spec in enumerate(args.sim_chain or [DEFAULT_SIM_CHAIN]):
-            out.append((_engine(SimBlasterTransport(make_sim_chain(spec)), args.read_budget),
-                        "USB-Blaster", f"SIM-{i}"))
-        return out
+def build_sim_chains(args: argparse.Namespace) -> list[HwChain]:
+    from .cable.sim import SimBlasterTransport, make_sim_chain
+    return [HwChain(i, ChainController(_engine(SimBlasterTransport(make_sim_chain(spec)),
+                                               args.read_budget)),
+                    hw_name="USB-Blaster", port=f"SIM-{i - 1}")
+            for i, spec in enumerate(args.sim_chain or [DEFAULT_SIM_CHAIN], 1)]
 
+
+def blaster_manager(args: argparse.Namespace, state: ServerState) -> CableManager:
+    """USB-Blasters: all attached, or those matching --blaster (serial or location)."""
     from .cable.ftdi_usb import FtdiUsbTransport, find_blasters
-    found = find_blasters()
-    for b in found:
-        log.info("found %s", b)
-    wanted = found
-    if args.blaster:
-        wanted = []
-        for sel in args.blaster:
+    sels = args.blaster or []
+    warned: set[str] = set()
+
+    def discover():
+        found = find_blasters()
+        if not sels:
+            return found
+        out = []
+        for sel in sels:
             hits = [b for b in found if b.matches(sel)]
-            if not hits:
-                log.error("--blaster %s: no such USB-Blaster", sel)
-            elif len(hits) > 1 and sel not in [h.location for h in hits]:
+            if len(hits) > 1 and sel not in [h.location for h in hits] and sel not in warned:
                 log.warning("--blaster %s matches %d cables (serials are not unique); "
                             "using all of them, select by location to pick one", sel, len(hits))
-            wanted += [h for h in hits if h not in wanted]
-    # Port names follow USB-n in enumeration order, as Intel's server does; the
-    # order is by physical location, so a cable keeps its name across restarts.
-    for b in wanted:
-        n = found.index(b)
-        try:
-            engine = _engine(FtdiUsbTransport(location=b.location), args.read_budget)
-        except Exception as e:                  # noqa: BLE001
-            log.error("cannot open %s: %s", b, e)
-            continue
-        out.append((engine, "USB-Blaster", f"USB-{n}"))
-    return out
+                warned.add(sel)
+            out += [h for h in hits if h not in out]
+        return out
+
+    def opener(info):
+        return _engine(FtdiUsbTransport(location=info.location), args.read_budget)
+
+    return CableManager(state, discover, opener, prefix="USB", hw_name="USB-Blaster")
+
+
+async def amain(args: argparse.Namespace) -> None:
+    state = ServerState([], password=args.password)
+    mgr = None
+    try:
+        if args.cable == "sim":
+            for c in build_sim_chains(args):
+                state.add_chain(c)
+                log.info("chain %d: %s [%s]", c.id, c.hw_name, c.port)
+        else:
+            mgr = blaster_manager(args, state)
+            await mgr.sync()                    # cables present at startup, USB-0.. in order
+            if not state.chains:
+                if args.no_hotplug:
+                    sys.exit("no USB-Blaster could be opened")
+                log.warning("no USB-Blaster yet; waiting for one to be plugged in")
+            if not args.no_hotplug:
+                asyncio.create_task(mgr.run(args.poll))
+                log.info("hot-plug on: checking for cables every %.1f s", args.poll)
+        await serve(state, args.host, args.port)
+    finally:
+        for c in state.chains.values():         # every cable still attached
+            try:
+                c.ctrl.e.close()
+            except Exception:                   # noqa: BLE001
+                log.exception("closing cable")
 
 
 def main() -> None:
@@ -73,6 +96,11 @@ def main() -> None:
                    help="serve only this USB-Blaster: serial number or USB location "
                         "(e.g. 1-1.4.2, see --list); repeat for several. Default: all")
     p.add_argument("--list", action="store_true", help="list attached USB-Blasters and exit")
+    p.add_argument("--no-hotplug", action="store_true",
+                   help="use only the cables attached at startup (default: cables plugged "
+                        "in later are added, unplugged ones removed)")
+    p.add_argument("--poll", type=float, default=1.0, metavar="SECONDS",
+                   help="how often hot-plug looks for cables (default %(default)s)")
     p.add_argument("--read-budget", type=int, default=READ_BUDGET,
                    help="max TDO bytes in flight (default %(default)s; lower it if reads "
                         "time out, genuine Blasters tolerate up to ~380)")
@@ -94,24 +122,12 @@ def main() -> None:
                   f"bcdDevice {b.bcd_device:04x}  {b.product}")
         return
 
-    engines = build_engines(args)
-    if not engines:
-        sys.exit("no cable could be opened")
-    chains = []
-    for i, (engine, hw_name, port) in enumerate(engines, 1):
-        chains.append(HwChain(i, ChainController(engine), hw_name=hw_name, port=port))
-        log.info("chain %d: %s [%s]", i, hw_name, port)
-    state = ServerState(chains, password=args.password)
+    if args.poll <= 0:
+        p.error("--poll must be > 0 (use --no-hotplug to disable hot-plug)")
     try:
-        asyncio.run(serve(state, args.host, args.port))
+        asyncio.run(amain(args))
     except KeyboardInterrupt:
         pass
-    finally:
-        for engine, _, _ in engines:
-            try:
-                engine.close()
-            except Exception:               # noqa: BLE001
-                log.exception("closing cable")
 
 
 if __name__ == "__main__":

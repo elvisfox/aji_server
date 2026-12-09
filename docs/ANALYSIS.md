@@ -401,6 +401,28 @@ Notes:
   per cable clean, 5 normal runs per cable clean (clone up to budget 256, genuine up to 380),
   and `jtagconfig -n` as the first thing touching both freshly reset cables through the server is OK.
 
+### Hot-plug (`ajiserver/hotplug.py`)
+
+AJI has no hardware-change notification. libaji_client polls `GET_HARDWARE` and drops
+chains the server no longer lists (`AJI_CLIENT::refresh_hardware`). It derives an
+`AJI_HARDWARE.persistent_id` from the chain id. `CableManager` therefore:
+* polls the USB bus every `--poll` seconds (default 1) and right after a USB error on any chain;
+* keys cables by USB location; a new USB address at a known location (replug between two
+  polls) means close and reopen;
+* opens new cables off the event loop; a failed open is logged once and retried while the
+  cable stays attached (a cable still settling, or one not bound to WinUSB on Windows);
+* never reuses a chain id for another location; the same location gets its old id and,
+  if free, its old `USB-n` name; otherwise the lowest free name;
+* on unplug, removes the chain: its opens are deleted, lock waiters are woken with
+  `BAD_HARDWARE`, later commands get `INVALID_CHAIN_ID` / `INVALID_OPEN_ID`, and the cable
+  is closed on its own worker thread after any operation still running there.
+
+`--no-hotplug` keeps the startup set. On hardware (macOS), the Terasic Blaster unplugged and
+replugged into the same socket was removed within a second and came back as chain 2 /
+`USB-1`, with chain 1 unaffected. Resetting an opened device from another process
+(`libusb_reset_device`) fails on macOS with "No such device", so replugging can't be
+emulated in software there.
+
 ---
 
 ## 5. Risks and open items (in priority order)
@@ -426,8 +448,7 @@ Notes:
 5. **Error-batch semantics:** the skip-after-error behaviour is inferred from the client.
    Confirm it with a packet capture against a real jtagd (look at the `-vv` trace format).
 6. **Blocker info** is sent with `CHAIN_IN_USE` and `CHAINS_CLAIMED`. Quartus shows it.
-7. Multiple cables work (see 4a). Cables are found at startup only: hot-plug (rescan
-   and `ADD/REMOVE_HARDWARE`), the `JtagClock` parameter and `WATCH_DATA` are not implemented.
-   An unplugged cable's chain should return `BAD_HARDWARE` until the server restarts (untested).
+7. Multiple cables and hot-plug work (see 4a). Not implemented: `ADD/REMOVE_HARDWARE`
+   (clients adding cables by hand), the `JtagClock` parameter and `WATCH_DATA`.
    A board swapped or power-cycled behind a cable is picked up by the next autoscan.
 8. ANY_SEQUENCE is fully bit-banged. Long TMS=0 runs could use byte-shift.

@@ -79,15 +79,24 @@ class HwChain:
         self.cond = asyncio.Condition()
         self.tag = 0                        # 0 = never scanned
         self.params: dict[str, int] = {"JtagClock": 6_000_000}
+        self.dead = False                   # cable removed (hot-unplug)
+        self.on_error = None                # called after a hardware error (hot-plug check)
 
     async def run(self, fn, *args):
+        if self.dead:
+            raise ChainError(Err.BAD_HARDWARE, "cable removed")
         loop = asyncio.get_running_loop()
         try:
             return await loop.run_in_executor(self.executor, functools.partial(fn, *args))
         except ChainError:
             raise
         except Exception as e:                  # USB / transport failure
-            log.exception("hardware error")
+            if self.dead:
+                raise ChainError(Err.BAD_HARDWARE, "cable removed") from e
+            log.error("hardware error on chain %d [%s]: %s", self.id, self.port, e)
+            log.debug("hardware error details", exc_info=True)
+            if self.on_error is not None:
+                self.on_error()                 # maybe unplugged: let hot-plug look now
             try:                                # resync cable + TAP state for next time
                 await loop.run_in_executor(self.executor, self.ctrl.recover)
             except Exception:                   # noqa: BLE001
@@ -111,6 +120,8 @@ class HwChain:
 
     async def _acquire(self, who: object, timeout_ms: int) -> int:
         async with self.cond:
+            if self.dead:
+                return Err.BAD_HARDWARE
             if self.owner is who:
                 return Err.LOCKED
             if self.owner is not None:
@@ -118,9 +129,12 @@ class HwChain:
                     return Err.CHAIN_IN_USE
                 t = None if timeout_ms >= INFINITE else timeout_ms / 1000
                 try:
-                    await asyncio.wait_for(self.cond.wait_for(lambda: self.owner is None), t)
+                    await asyncio.wait_for(
+                        self.cond.wait_for(lambda: self.owner is None or self.dead), t)
                 except asyncio.TimeoutError:
                     return Err.CHAIN_IN_USE
+                if self.dead:
+                    return Err.BAD_HARDWARE
             self.owner = who
             return Err.NO_ERROR
 
@@ -143,7 +157,7 @@ class HwChain:
 
 class ServerState:
     def __init__(self, chains: list[HwChain], password: str | None = None) -> None:
-        self.chains = {c.id: c for c in chains}
+        self.chains: dict[int, HwChain] = {}
         self.password = password
         self.opens: dict[int, OpenHandle] = {}
         self._next_open = FIRST_OPEN_ID
@@ -151,8 +165,33 @@ class ServerState:
         self.defined: dict[int, tuple[int, str, int]] = {}
         self.defined_tag = 1
         for c in chains:
-            c.ctrl.defined = self.defined
+            self.add_chain(c)
         self.t0 = time.monotonic()
+
+    def add_chain(self, chain: HwChain) -> None:
+        if chain.id in self.chains or not 0 < chain.id < FIRST_OPEN_ID:
+            raise ValueError(f"bad chain id {chain.id}")
+        chain.ctrl.defined = self.defined
+        self.chains[chain.id] = chain
+
+    async def remove_chain(self, chain: HwChain) -> None:
+        """Hot-unplug: forget the chain, drop its opens and locks, close the cable.
+        Clients see it vanish from GET_HARDWARE; commands still naming it fail
+        (INVALID_CHAIN_ID / INVALID_OPEN_ID / BAD_HARDWARE) instead of hanging."""
+        chain.dead = True
+        self.chains.pop(chain.id, None)
+        for oid in [i for i, o in self.opens.items() if o.chain is chain]:
+            del self.opens[oid]
+        async with chain.cond:
+            chain.owner = None
+            chain.cond.notify_all()             # lock waiters wake up and see .dead
+        # Close on the chain's own thread, after any operation still running there.
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(chain.executor, chain.ctrl.e.close)
+        except Exception as e:                  # noqa: BLE001 - it is gone anyway
+            log.debug("closing removed cable: %s", e)
+        chain.executor.shutdown(wait=False)
 
     def new_open_id(self) -> int:
         self._next_open += 1
@@ -374,7 +413,7 @@ class Session:
         for op in [o for o in self.state.opens.values() if o.session is self]:
             await op.chain.release(op)
             del self.state.opens[op.id]
-        for chain in self.state.chains.values():
+        for chain in list(self.state.chains.values()):
             await chain.release(self)
 
     # ------------------------------------------------------------ lookups
@@ -421,7 +460,8 @@ class Session:
         if want < 1:
             return Err.UNIMPLEMENTED            # v0 inline format not supported
         data = Writer()
-        for c in self.state.chains.values():
+        chains = sorted(self.state.chains.values(), key=lambda c: c.id)
+        for c in chains:
             data.int(c.id)
             data.string(c.hw_name)
             data.string(c.port)
@@ -431,7 +471,7 @@ class Session:
                 data.int(c.features)
         payload = data.getvalue()
         self.link.send_fifo(0, payload)
-        w.int(len(self.state.chains))
+        w.int(len(chains))
         w.int(len(payload))
         return Err.NO_ERROR
 
