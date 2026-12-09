@@ -456,6 +456,13 @@ Serial Flash Loader before a flash operation). With Intel's server it does.
   is unchanged (22 s), and the GUI shows the percentage. The limit applies only while the
   consuming command runs: a command's data can arrive before the command packet, so a
   limit at other times could deadlock.
+* **Socket buffers.** Over the VPN the GUI then stopped at ~60%. The rest of the bitstream
+  (~5 MB) was still parked in TCP buffers when Quartus finished sending. On the Mac,
+  the receive buffer alone held 300–900 KB. Client connections now use a 64 KB receive
+  buffer (`RCVBUF_BYTES`, set on the listening socket so the window is small from the
+  start). The Mac backlog dropped to 65–105 KB, configuration time is unchanged, and the
+  GUI reaches ~91%. The last ~9% is held in the client's send buffer and in flight, which
+  the server does not control.
 
 ### Where an Examine's time goes; FTDI latency timer (2026-12-09)
 

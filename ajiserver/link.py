@@ -115,6 +115,15 @@ class Link:
         for off in range(0, len(data), MAX_PACKET):
             self._send(mux, data[off:off + MAX_PACKET])
 
+    def socket_backlog(self) -> int:
+        """Bytes received by the kernel but not yet read by us (debugging)."""
+        import fcntl, struct, termios
+        sock = self.w.get_extra_info("socket")
+        try:
+            return struct.unpack("i", fcntl.ioctl(sock.fileno(), termios.FIONREAD, b"\0\0\0\0"))[0]
+        except (OSError, AttributeError):
+            return -1
+
     def send_notify(self, data: bytes) -> None:
         """Asynchronous notification (mux 1), written at once: it reports work in
         progress, so it must not wait for the reply of the packet being run."""

@@ -413,8 +413,8 @@ class Session:
             w.begin_block(Cmd.PROGRESS)
             w.int(op.progress_bits & 0xFFFFFFFF)
             self.link.send_notify(w.getvalue())
-            log.debug("PROGRESS %d bits (FIFO buffered: %d bytes)", op.progress_bits,
-                      len(self.link.fifo(0).buf))
+            log.debug("PROGRESS %d bits (FIFO %d bytes, socket %d bytes)", op.progress_bits,
+                      len(self.link.fifo(0).buf), self.link.socket_backlog())
 
     async def fifo_read(self, index: int, n: int) -> bytes:
         """Read a command's FIFO payload, refusing impossible sizes up front."""
@@ -1040,11 +1040,31 @@ class Session:
         return Err.NO_ERROR
 
 
+# TCP receive buffer for client connections.  Small, so the client cannot park
+# megabytes of a streamed configuration in socket buffers: Quartus' client only
+# passes PROGRESS on to the GUI while it is still sending (see STREAM_WINDOW_BYTES).
+# 64 KB per ~8 ms round trip still allows ~8 MB/s inbound, far more than a Blaster.
+RCVBUF_BYTES = 64 << 10
+
+
+def _small_rcvbuf(sock) -> None:
+    import socket as _s
+    try:
+        sock.setsockopt(_s.SOL_SOCKET, _s.SO_RCVBUF, RCVBUF_BYTES)
+    except OSError as e:                                # noqa: BLE001
+        log.debug("SO_RCVBUF: %s", e)
+
+
 async def serve(state: ServerState, host: str, port: int) -> None:
     async def on_client(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        sock = w.get_extra_info("socket")
+        if sock is not None:
+            _small_rcvbuf(sock)
         await Session(state, r, w).serve()
 
     srv = await asyncio.start_server(on_client, host, port)
+    for sock in srv.sockets:                    # accepted sockets inherit it (window scale)
+        _small_rcvbuf(sock)
     log.info("AJI server listening on %s",
              ", ".join(str(s.getsockname()) for s in srv.sockets))
     async with srv:
