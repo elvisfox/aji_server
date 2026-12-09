@@ -101,6 +101,10 @@ def main() -> None:
                         "in later are added, unplugged ones removed)")
     p.add_argument("--poll", type=float, default=1.0, metavar="SECONDS",
                    help="how often hot-plug looks for cables (default %(default)s)")
+    p.add_argument("--device-table", metavar="FILE",
+                   help="device names / IR lengths by IDCODE (see tools/dump_devices.py "
+                        "and examples/device_table.tsv); the vendor's programmer GUI "
+                        "needs its own names to recognise a device")
     p.add_argument("--read-budget", type=int, default=READ_BUDGET,
                    help="max TDO bytes in flight (default %(default)s; lower it if reads "
                         "time out, genuine Blasters tolerate up to ~380)")
@@ -122,6 +126,13 @@ def main() -> None:
                   f"bcdDevice {b.bcd_device:04x}  {b.product}")
         return
 
+    if args.device_table:
+        from .devices import load_device_table
+        try:
+            n = load_device_table(args.device_table)
+        except (OSError, ValueError) as e:
+            p.error(f"--device-table: {e}")
+        log.info("device table: %d entries from %s", n, args.device_table)
     if args.poll <= 0:
         p.error("--poll must be > 0 (use --no-hotplug to disable hot-plug)")
     try:

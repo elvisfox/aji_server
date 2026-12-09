@@ -1,0 +1,5 @@
+# Example device table for --device-table: a single entry (Cyclone V E A9).
+# Make a complete one from your own installation of the vendor's tools with
+# tools/dump_devices.py (see README). Columns, tab separated:
+# idcode, irlen, features, mask, reserved, name
+02B140DD	10	4	00000000	0	5CE(BA9|FA9)

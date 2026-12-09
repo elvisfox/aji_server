@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import claims as aji_claims
-from .chain import ChainController, ChainError, Context
+from .chain import CAPTURED_PARAMS, ChainController, ChainError, Context, captured_text
 from .jtag.engine import mask
 from .jtag.tap import Tap
 from .link import Link
@@ -234,6 +234,7 @@ class Session:
             Cmd.READ_CHAIN: self.h_read_chain,
             Cmd.SET_PARAMETER: self.h_set_parameter,
             Cmd.GET_PARAMETER: self.h_get_parameter,
+            Cmd.GET_PARAMETER_BLOCK: self.h_get_parameter_block,
             Cmd.OPEN_DEVICE: self.h_open_device,
             Cmd.OPEN_ENTIRE_CHAIN: self.h_open_entire_chain,
             Cmd.CLOSE_DEVICE: self.h_close_device,
@@ -548,6 +549,7 @@ class Session:
 
     async def h_lock_chain(self, rd: Reader, w: Writer) -> int:
         chain = self.chain(rd.int())
+        log.debug("LOCK_CHAIN chain %d [%s]", chain.id, chain.port)
         return await self._acquire(chain, self, rd.int())
 
     async def h_unlock_chain(self, rd: Reader, w: Writer) -> int:
@@ -559,6 +561,8 @@ class Session:
         chain = self.chain(rd.int())
         client_tag = rd.int()
         autoscan = rd.int() if rd.remaining() >= 4 else 0
+        log.debug("%s chain %d [%s] tag %d autoscan %d", "SCAN_CHAIN" if force else "READ_CHAIN",
+                  chain.id, chain.port, client_tag, autoscan)
         # Autoscan also rescans a chain nobody has a device open on: the FPGA may
         # have reconfigured behind our back (nCONFIG, boot from flash, power cycle).
         # Its SLD hub then answers only after a Test-Logic-Reset, which the scan
@@ -608,6 +612,21 @@ class Session:
             return Err.UNIMPLEMENTED
         w.int(chain.params[name])
         return Err.NO_ERROR
+
+    async def h_get_parameter_block(self, rd: Reader, w: Writer) -> int:
+        # int chain, str name, int valuemax, int valuetx, raw[valuetx] -> int len, raw[len]
+        chain = self.chain(rd.int())
+        name = rd.string()
+        valuemax, valuetx = rd.int(), rd.int()
+        tx = rd.raw(valuetx) if valuetx else b""
+        if name in CAPTURED_PARAMS:
+            value = captured_text(chain.ctrl.captured[name])[:valuemax]
+            w.int(len(value))
+            w.raw(value)
+            return Err.NO_ERROR
+        log.info("GET_PARAMETER_BLOCK %s (max %d, sent %d bytes %s): unknown",
+                 name, valuemax, valuetx, tx[:32].hex())
+        return Err.UNIMPLEMENTED
 
     async def h_open_device(self, rd: Reader, w: Writer) -> int:
         chain = self.chain(rd.int())

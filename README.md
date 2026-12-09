@@ -57,6 +57,33 @@ and its opens and locks are dropped (clients get `INVALID_OPEN_ID` / `BAD_HARDWA
 ids are never reused for another socket; a cable put back into the same socket gets its old
 chain id and, if free, its old `USB-n` name. The server also starts with no cable attached.
 
+## Device names for the programmer GUI
+
+Quartus' programmer GUI recognises a device by the name the JTAG server reports for
+it, and expects the names Intel's own server uses, e.g. `5CE(BA9|FA9)` for IDCODE
+`02B140DD`. With any other name the device shows up as `UNKNOWN_<idcode>`. This
+project doesn't ship Intel's device list: it comes with Quartus and is covered by
+Intel's license. `examples/device_table.tsv` has one entry (Cyclone V E A9) to show the
+format:
+
+```
+python -m ajiserver --device-table examples/device_table.tsv
+```
+
+To use the full list from your own Quartus installation, ask Intel's JTAG server for it.
+On a machine where Quartus is installed and its JTAG server is running (no cable
+needed):
+
+```
+python tools/dump_devices.py 127.0.0.1:1309 -o device_table.tsv
+python -m ajiserver --device-table device_table.tsv
+```
+
+**Disclaimer:** `tools/dump_devices.py` is provided for reference only. The table it
+saves is data from Intel's software. Using, copying or sharing it is governed by
+Intel's license agreement (EULA) for Quartus, which you must respect at all times.
+Don't commit or redistribute the file (`device_table.tsv` is in `.gitignore`).
+
 ## Layout
 
 - `ajiserver/protocol.py`: wire format.
@@ -66,7 +93,8 @@ chain id and, if free, its old `USB-n` name. The server also starts with no cabl
 - `jtag/`: TAP state machine and engine.
 - `cable/`: USB-Blaster encoder, FT245 USB transport and simulator.
 - `hotplug.py`: adds and removes cables while the server runs.
-- `tools/`: test client and hardware utilities.
+- `tools/`: test client, hardware utilities, `dump_devices.py`.
+- `examples/device_table.tsv`: example `--device-table` file.
 
 ## References
 

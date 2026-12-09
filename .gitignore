@@ -5,3 +5,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.log
+
+# device tables dumped from a vendor installation (tools/dump_devices.py)
+/device_table.tsv

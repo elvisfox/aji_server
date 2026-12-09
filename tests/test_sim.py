@@ -628,6 +628,54 @@ def test_autoscan_rescans_idle_chain():
         st.stop()
 
 
+def test_captured_parameters():
+    """The Quartus GUI reads these GET_PARAMETER_BLOCK text parameters after a
+    chain scan.  Format as Intel's jtagserver 25.1 sends them (captured from it
+    with one 5CEA9: "(02B140DD) [32]", "(155) [10]", "(0) [1]", "(0) [1]")."""
+    st = ServerThread()
+    try:
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+
+        def get(name, vmax=3072):
+            r = c.transact([(Cmd.GET_PARAMETER_BLOCK, [("i", 1), ("s", name), ("i", vmax),
+                                                       ("i", 0)])])[0]
+            return r.raw(r.int())
+
+        c.lock_chain(1)
+        assert get("CapturedDR") == b"()\0"               # never scanned
+        c.read_chain(1)
+        # pos 0 = FPGA (IR 10, captures ...01), pos 1 = HPS DAP (IR 4)
+        assert get("CapturedDR") == f"({HPS:08X}{FPGA:08X}) [64]".encode() + b"\0"
+        assert get("CapturedIR") == b"(0401) [14]\0"
+        assert get("CapturedBypass") == b"(0) [2]\0"
+        assert get("NormalBypass") == b"(0) [2]\0"
+        assert get("CapturedDR", 4) == b"(4BA"             # honours valuemax
+        try:
+            get("Nope")
+            raise AssertionError("unknown parameter accepted")
+        except AjiError as e:
+            assert e.code == Err.UNIMPLEMENTED
+        c.s.close()
+    finally:
+        st.stop()
+
+
+def test_device_table():
+    """--device-table names (as the vendor's server reports them) override the
+    built-in ones, also for other silicon revisions of the same part."""
+    from ajiserver import devices
+    try:
+        assert devices.load_device_table(str(ROOT / "examples" / "device_table.tsv")) == 1
+        ctrl, _ = make_ctrl("0x02b140dd,0x12b140dd")       # same part, two revisions
+        devs = ctrl.scan()
+        assert [(d.name, d.irlen, d.features) for d in devs] == [("5CE(BA9|FA9)", 10, 4)] * 2
+        ctrl, _ = make_ctrl(SPEC)                          # not in the table: built-in names
+        assert ctrl.scan()[0].name.startswith("5CSEA6")
+    finally:
+        devices.DEVICE_TABLE.clear()
+        devices.DEVICE_TABLE_BY_PART.clear()
+
+
 class FakeCable:
     def __init__(self, location: str, address: int, spec: str = SPEC) -> None:
         self.location, self.address, self.spec = location, address, spec

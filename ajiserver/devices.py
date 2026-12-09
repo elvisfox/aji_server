@@ -4,6 +4,7 @@ from __future__ import annotations
 
 ALTERA_MFR = 0x0DD          # IDCODE[11:0] for Altera/Intel PSG (JEDEC 0x6E)
 VERSION_MASK = 0x0FFFFFFF   # ignore the 4-bit silicon revision
+POSSIBLE_HUB = 4            # AJI_DEVFEAT_POSSIBLE_HUB
 
 NAMES: dict[int, str] = {
     # Cyclone III / IV E / 10 LP share part ids
@@ -35,14 +36,49 @@ NAMES: dict[int, str] = {
 IRLEN_BY_ID: dict[int, int] = {0x0BA00477: 4}
 
 
-def lookup(idcode: int | None) -> tuple[str, int | None, bool]:
-    """Returns (name, irlen or None if unknown, possible SLD hub)."""
+# Optional device table (--device-table), loaded at startup.  The vendor's
+# programmer GUI matches the device *name* the server reports against its own part
+# list: names such as "5CE(BA9|FA9)" list the candidate parts, while a name it
+# doesn't know makes the device show up as UNKNOWN_<idcode>.
+# idcode -> (name, irlen, AJI_DEVFEAT features)
+DEVICE_TABLE: dict[int, tuple[str, int, int]] = {}
+DEVICE_TABLE_BY_PART: dict[int, tuple[str, int, int]] = {}   # keyed by idcode & VERSION_MASK
+
+
+def load_device_table(path: str) -> int:
+    """Load a device table as written by tools/dump_devices.py: one device per line,
+    tab separated: idcode (hex), irlen, features (hex), mask (hex), reserved, name.
+    Lines starting with '#' are comments.  Returns the number of entries."""
+    table: dict[int, tuple[str, int, int]] = {}
+    with open(path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.rstrip("\r\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) < 6:
+                raise ValueError(f"{path}:{lineno}: expected 6 tab-separated columns")
+            table[int(cols[0], 16)] = (cols[5], int(cols[1]), int(cols[2], 16))
+    DEVICE_TABLE.clear()
+    DEVICE_TABLE.update(table)
+    DEVICE_TABLE_BY_PART.clear()
+    # Revision-specific entries (top nibble set) must not shadow the generic one.
+    for idc in sorted(table, key=lambda i: (i >> 28) != 0):
+        DEVICE_TABLE_BY_PART.setdefault(idc & VERSION_MASK, table[idc])
+    return len(table)
+
+
+def lookup(idcode: int | None) -> tuple[str, int | None, int]:
+    """Returns (name, irlen or None if unknown, AJI_DEVFEAT features)."""
     if idcode is None:
-        return "", None, False
+        return "", None, 0
+    hit = DEVICE_TABLE.get(idcode) or DEVICE_TABLE_BY_PART.get(idcode & VERSION_MASK)
+    if hit is not None:
+        return hit
     key = idcode & VERSION_MASK
     if key in IRLEN_BY_ID:
-        return NAMES.get(key, ""), IRLEN_BY_ID[key], False
+        return NAMES.get(key, ""), IRLEN_BY_ID[key], 0
     if (idcode & 0xFFF) == ALTERA_MFR:
         # Every Altera/Intel FPGA and CPLD in OpenOCD's configs uses irlen 10.
-        return NAMES.get(key, f"Intel 0x{idcode:08X}"), 10, True
-    return "", None, False
+        return NAMES.get(key, f"Intel 0x{idcode:08X}"), 10, POSSIBLE_HUB
+    return "", None, 0

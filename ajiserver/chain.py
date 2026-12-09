@@ -43,6 +43,24 @@ SLD_OVERLAY_IR = 0x00E     # USER1 on Intel FPGAs: selects the SLD hub's overlay
 SLD_OVERLAID_IR = 0x00C    # USER0: data register of the node the overlay selects
 
 
+# Quartus' programmer GUI (pgm_japi.dll) reads these after every chain scan and
+# refuses the cable ("check your hardware") without them.  Names as Intel's
+# jtagserver uses them; values are (bit length, bits), first bit out = LSB.
+CAPTURED_PARAMS = ("CapturedDR",        # DR after reset: IDCODE (32) / BYPASS (1) per TAP
+                   "CapturedIR",        # IR capture value (...01 per TAP), total IR length
+                   "CapturedBypass",    # BYPASS registers just after loading BYPASS
+                   "NormalBypass")      # BYPASS registers on a second scan
+
+
+def captured_text(value: tuple[int, int] | None) -> bytes:
+    """Wire format of Intel's jtagserver 25.1: e.g. "(02B140DD) [32]" and a NUL;
+    "()" and a NUL when the chain could not be read."""
+    if value is None:
+        return b"()\0"
+    n, bits = value
+    return f"({bits:0{(n + 3) // 4}X}) [{n}]".encode() + b"\0"
+
+
 class ChainError(Exception):
     def __init__(self, code: int, msg: str = "") -> None:
         super().__init__(msg or str(code))
@@ -89,14 +107,19 @@ class ChainController:
         # DEFINE_DEVICE for one position: pos -> (idcode, irlen, name, features).
         # Kept across rescans while that position still has the same IDCODE.
         self.pos_defined: dict[int, tuple[int, int, str, int]] = {}
+        # Chain-test values of the last scan, served as GET_PARAMETER_BLOCK text
+        # parameters exactly as Intel's jtagserver does (see captured_text()).
+        self.captured: dict[str, tuple[int, int] | None] = dict.fromkeys(CAPTURED_PARAMS)
 
     # ------------------------------------------------------------ detection
     def scan(self) -> list[Device]:
         e = self.e
         # 1. IDCODE / BYPASS bits after reset, shifting ones in.
+        self.captured = dict.fromkeys(CAPTURED_PARAMS)     # "()" unless the scan succeeds
         e.reset()
         nbits = 32 * MAX_TAPS + 32
         tdo = e.shift_dr(mask(nbits), nbits, True, end=Tap.RUN_TEST_IDLE)
+        dr_after_reset = tdo
         ids: list[int | None] = []
         pos = 0
         while pos + 32 <= nbits and len(ids) <= MAX_TAPS:
@@ -121,13 +144,22 @@ class ChainController:
         total_ir = (ones & -ones).bit_length() - 1 if ones else -1
         if total_ir <= 0:
             raise ChainError(87, "cannot measure IR length")
+        ir_capture = tdo & mask(total_ir)       # first bits out: what Capture-IR loaded
+        # 2b. Every IR now holds BYPASS: one more DR scan reads the BYPASS bits.
+        ntap = len(ids)
+        bypass = e.shift_dr(0, ntap, True, end=Tap.RUN_TEST_IDLE)
+        bypass2 = e.shift_dr(0, ntap, True, end=Tap.RUN_TEST_IDLE)
+        dr_len = sum(32 if i is not None else 1 for i in ids)
+        self.captured = {"CapturedDR": (dr_len, dr_after_reset & mask(dr_len)),
+                         "CapturedIR": (total_ir, ir_capture),
+                         "CapturedBypass": (ntap, bypass),
+                         "NormalBypass": (ntap, bypass2)}
 
         # 3. Split total IR among TAPs: definitions, then database, then deduce
         #    a single unknown from the total.
         devs: list[Device] = []
         for idc in ids:
-            name, irlen, hub = devdb.lookup(idc)
-            feats = int(DevFeat.POSSIBLE_HUB) if hub else 0
+            name, irlen, feats = devdb.lookup(idc)
             if idc is not None and idc in self.defined:
                 irlen, name, feats = self.defined[idc]
             pd = self.pos_defined.get(len(devs))

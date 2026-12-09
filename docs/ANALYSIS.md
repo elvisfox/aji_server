@@ -401,6 +401,43 @@ Notes:
   per cable clean, 5 normal runs per cable clean (clone up to budget 256, genuine up to 380),
   and `jtagconfig -n` as the first thing touching both freshly reset cables through the server is OK.
 
+### Programmer GUI: chain-test parameters and device names (2026-12-09)
+
+`jtagconfig` and `quartus_pgm -a` worked, but the Quartus 25.1 programmer GUI's Auto
+Detect on a good chain said "check your hardware". After each scan the GUI reads four
+text parameters through `GET_PARAMETER_BLOCK` (0xAD: `int chain, str name, int
+valuemax, int valuetx, raw[valuetx]` → `int len, raw[len]`), and refuses the cable if
+they are missing. Their format was taken from Intel's jtagserver 25.1 (a Blaster shared
+to the PC with USB/IP), with one 5CEA9 on the chain:
+
+| Parameter | `jtagconfig --debug` label | Intel's reply |
+|---|---|---|
+| `CapturedDR` | Captured DR after reset | `(02B140DD) [32]` + NUL |
+| `CapturedIR` | Captured IR after reset | `(155) [10]` + NUL |
+| `CapturedBypass` | Captured Bypass after reset | `(0) [1]` + NUL |
+| `NormalBypass` | Captured Bypass chain | `(0) [1]` + NUL |
+
+The format is `(HEX) [N]`: N bits, first bit out = LSB, upper-case hex padded to
+⌈N/4⌉ digits. A chain that can't be read gives `()`. `pgm_japi.dll` parses these
+("Fail to interpret CapturedDR", "more than three continuous extra bits detected at the
+end of the chain"). The scan measures all four: the IDCODE/BYPASS shift gives the DR,
+the first bits out of the IR-length shift give the IR capture, and two short DR scans
+with every TAP in BYPASS give the last two. Our server's `jtagconfig --debug` output now
+matches Intel's.
+
+With that, the GUI listed the device as `UNKNOWN_2B140DD`. It matches the device name
+the server reports against its own part list, and expects Intel's names
+(`5CE(BA9|FA9)`, i.e. "5CEBA9 or 5CEFA9"), which come from Quartus' device database. The
+client doesn't fill in names itself (an empty name stays empty). Intel's server hands
+its table out through `GET_QUARTUS_DEVICES` (289 devices in 25.1: idcode, irlen,
+features, mask, reserved, name). The project doesn't ship that table:
+`--device-table FILE` loads one, `tools/dump_devices.py` saves it from a local Intel
+server, and `examples/device_table.tsv` has the single 5CEA9 entry. With it, Auto Detect
+offers 5CEFA9 / 5CEBA9 as with Intel's server.
+
+One remaining difference: Intel's server answers `GET_PARAMETER JtagClock` on a
+USB-Blaster with an error; ours reports 6 MHz.
+
 ### Hot-plug (`ajiserver/hotplug.py`)
 
 AJI has no hardware-change notification. libaji_client polls `GET_HARDWARE` and drops
