@@ -32,6 +32,23 @@ def nbytes(bits: int) -> int:
     return (bits + 7) // 8
 
 
+# PROGRESS notifications (bits of user data written since the open's lock, as
+# aji_register_progress_callback defines them) at most this often.  Quartus shows
+# them as the percentage of a configuration; Intel's server sends them too.
+PROGRESS_INTERVAL_S = 1.0
+
+# ACCESS_DR_MULTIPLE writes this long or longer are shifted while they arrive
+# (streamed) instead of after the whole payload is in: the programmer sends a
+# configuration (~13 MB for a 5CEA9) as one such command.
+STREAM_MIN_BYTES = 64 << 10
+STREAM_CHUNK_BYTES = 32 << 10
+# While streaming, read at most this far ahead of the scan.  The backpressure
+# keeps the client sending for the whole configuration, and Quartus' client only
+# passes PROGRESS on to the GUI while it sends: with all the data read at once
+# (it finished in ~2 s), the GUI stayed at the percentage it had then.  Intel's
+# server evidently paces the client too: its GUI percentage moves.
+STREAM_WINDOW_BYTES = 512 << 10
+
 # Largest FIFO payload a single command may announce.  A full-device SOF is one
 # ~100 Mbit DR (~13 MB); anything near 4 Gbit is a broken client request (seen:
 # ACCESS_DR with length/write/read = 0xFFFFFFFF and no data).  Refuse it *before*
@@ -42,6 +59,10 @@ MAX_FIFO_BYTES = 128 << 20
 # ---------------------------------------------------------------------------
 # Shared state
 # ---------------------------------------------------------------------------
+
+class _NotStreamable(Exception):
+    """A long write that must take the buffered path after all."""
+
 
 @dataclass(eq=False)
 class OpenHandle:
@@ -55,6 +76,8 @@ class OpenHandle:
     # a chain: clients select a node through one open and scan through another
     # (OpenOCD), so what must survive is the hardware as *this client* left it.
     ctx: Context = field(default_factory=Context)
+    progress_bits: int = 0                # user data written since this open's lock
+    progress_sent: float = 0.0            # monotonic time of the last PROGRESS
 
     @property
     def last_ir(self) -> int | None:
@@ -116,6 +139,8 @@ class HwChain:
 
     async def restore_for(self, who: object) -> None:
         """AJI lock semantics: a device open finds its IR / overlay as it left them."""
+        if isinstance(who, OpenHandle):
+            who.progress_bits = 0               # progress counts from aji_lock
         if isinstance(who, OpenHandle) and self.tag:
             await self.run(self.ctrl.restore, who.ctx, who.position)
 
@@ -374,6 +399,22 @@ class Session:
             err = Err.INTERNAL_ERROR
         log.debug("%s -> %s", name, Err(err).name if err in Err._value2member_map_ else err)
         return int(err)
+
+    def progress(self, op: OpenHandle, bits: int) -> None:
+        """Account `bits` of user data written through `op`, and tell the client
+        (PROGRESS on mux 1) if it has not heard for PROGRESS_INTERVAL_S."""
+        if bits <= 0:
+            return
+        op.progress_bits += bits
+        now = time.monotonic()
+        if now - op.progress_sent >= PROGRESS_INTERVAL_S:
+            op.progress_sent = now
+            w = Writer()
+            w.begin_block(Cmd.PROGRESS)
+            w.int(op.progress_bits & 0xFFFFFFFF)
+            self.link.send_notify(w.getvalue())
+            log.debug("PROGRESS %d bits (FIFO buffered: %d bytes)", op.progress_bits,
+                      len(self.link.fifo(0).buf))
 
     async def fifo_read(self, index: int, n: int) -> bytes:
         """Read a command's FIFO payload, refusing impossible sizes up front."""
@@ -799,11 +840,34 @@ class Session:
         n, flags = rd.int(), rd.int()
         return flags, [tuple(rd.int() for _ in range(6)) for _ in range(n)]
 
+    async def _discard_fifo(self, n: int) -> None:
+        while n > 0:
+            k = min(n, STREAM_CHUNK_BYTES)
+            await self.fifo_read(0, k)
+            n -= k
+
     async def h_access_dr_multiple(self, rd: Reader, w: Writer) -> int:
         flags, items = self._read_dr_multiple(rd)
-        wdata = [await self.fifo_read(0, nbytes(it[3])) if it[3] else b"" for it in items]
         if not items:
             return Err.INVALID_PARAMETER
+        # The last item's data comes last on the FIFO: a long write there can be
+        # shifted while it arrives (a configuration).  Not with TDO to collect.
+        last = items[-1]
+        stream = (nbytes(last[3]) >= STREAM_MIN_BYTES and not any(it[5] for it in items)
+                  and all(0 < it[1] and it[2] + it[3] <= it[1] for it in items))
+        if stream:
+            wdata = [await self.fifo_read(0, nbytes(it[3])) if it[3] else b""
+                     for it in items[:-1]]
+            try:
+                return await self._dr_multiple_stream(flags, items, wdata, w)
+            except _NotStreamable:
+                wdata.append(await self.fifo_read(0, nbytes(last[3])))
+            except ChainError:
+                await self._discard_fifo(nbytes(last[3]))   # keep the FIFO in step
+                raise
+        else:
+            wdata = [await self.fifo_read(0, nbytes(it[3])) if it[3] else b""
+                     for it in items]
         for _, length, woff, wlen, roff, rlen in items:
             if length == 0 or woff + wlen > length or roff + rlen > length:
                 return Err.INVALID_PARAMETER
@@ -825,6 +889,58 @@ class Session:
                 out += ((tdo >> it[4]) & mask(it[5])).to_bytes(nbytes(it[5]), "little")
         if out:
             self.link.send_fifo(0, bytes(out))
+        for op, it in zip(ops, items):
+            self.progress(op, it[3])
+        if self.version >= 11:
+            w.int(self.state.timestamp())
+        return Err.NO_ERROR
+
+    async def _dr_multiple_stream(self, flags: int, items: list, wdata: list[bytes],
+                                  w: Writer) -> int:
+        """ACCESS_DR_MULTIPLE whose last item's write data is shifted as it arrives.
+        Raises _NotStreamable (nothing consumed) if the buffered path must be used."""
+        ops = self._multi_opens([it[0] for it in items])
+        end = Tap.PAUSE_DR if flags & DrFlags.END_PAUSE_DR else Tap.UPDATE_DR
+        chain, ctrl = ops[0].chain, ops[0].chain.ctrl
+        big_op, (_, blen, bwoff, bwlen, _, _) = ops[-1], items[-1]
+        if big_op.last_ir == ctrl.overlay_ir.get(big_op.position):
+            raise _NotStreamable                    # overlay writes need their value checked
+        scan = [(op.position, op.last_ir, it[1],
+                 (int.from_bytes(wd, "little") & mask(it[3])) << it[2])
+                for op, it, wd in zip(ops[:-1], items[:-1], wdata)]
+        scan.append((big_op.position, big_op.last_ir, blen, 0))
+        view = self._claim_view(chain)
+        for op, (p, ir, length, tdi) in zip(ops, scan):
+            self._check_dr(view, ctrl, p, ir, length, tdi, op.ctx)
+        ctxs = {op.position: op.ctx for op in ops}
+        for op, it in zip(ops[:-1], items[:-1]):
+            self.progress(op, it[3])
+        log.debug("ACCESS_DR_MULTIPLE: streaming %d bits", bwlen)
+        await chain.run(ctrl.dr_stream_begin, scan, len(scan) - 1, bwoff, bwlen)
+        left = bwlen
+        fifo = self.link.fifo(0)
+        await fifo.set_limit(STREAM_WINDOW_BYTES)
+        try:
+            while left:
+                bits = min(left, STREAM_CHUNK_BYTES * 8)
+                data = int.from_bytes(await self.fifo_read(0, nbytes(bits)), "little")
+                if left == bits:
+                    await chain.run(ctrl.dr_stream_end, data, bits, end, ctxs)
+                else:
+                    await chain.run(ctrl.dr_stream_data, data, bits)
+                left -= bits
+                self.progress(big_op, bits)
+        except ChainError:
+            raise                                   # chain.run has recovered already
+        except BaseException:                       # client gone mid-stream
+            if not chain.dead:
+                try:
+                    await chain.run(ctrl.recover)   # leave Shift-DR: Test-Logic-Reset
+                except ChainError:
+                    pass
+            raise
+        finally:
+            await fifo.set_limit(None)
         if self.version >= 11:
             w.int(self.state.timestamp())
         return Err.NO_ERROR
@@ -889,6 +1005,7 @@ class Session:
         out = await op.chain.run(work)
         if rlen:
             self.link.send_fifo(0, out)
+        self.progress(op, wlen * batch)
         if self.version >= 11:
             w.int(self.state.timestamp())
         return Err.NO_ERROR

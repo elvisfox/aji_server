@@ -16,9 +16,21 @@ class ByteStream:
         self.buf = bytearray()
         self.cond = asyncio.Condition()
         self.closed = False
+        # Bytes to buffer before the read loop stops reading the socket (TCP
+        # backpressure); None = unlimited.  Set only while a command is consuming
+        # this FIFO: a command's data can arrive before the command packet, so a
+        # limit at any other time could deadlock.
+        self.limit: int | None = None
+
+    async def set_limit(self, limit: int | None) -> None:
+        async with self.cond:
+            self.limit = limit
+            self.cond.notify_all()
 
     async def feed(self, data: bytes) -> None:
         async with self.cond:
+            await self.cond.wait_for(
+                lambda: self.limit is None or len(self.buf) < self.limit or self.closed)
             self.buf += data
             self.cond.notify_all()
 
@@ -36,6 +48,7 @@ class ByteStream:
                 raise ConnectionError("connection closed while waiting for FIFO data")
             out = bytes(self.buf[:n])
             del self.buf[:n]
+            self.cond.notify_all()                  # room for a blocked feed()
             return out
 
 
@@ -101,6 +114,13 @@ class Link:
         mux = MUX_FIFO_BASE + index
         for off in range(0, len(data), MAX_PACKET):
             self._send(mux, data[off:off + MAX_PACKET])
+
+    def send_notify(self, data: bytes) -> None:
+        """Asynchronous notification (mux 1), written at once: it reports work in
+        progress, so it must not wait for the reply of the packet being run."""
+        if log.isEnabledFor(5):
+            log.log(5, "TX mux%d %s", MUX_NOTIFY, data.hex())
+        self.w.write(packet_header(MUX_NOTIFY, len(data)) + data)
 
     def flush(self) -> None:
         if self._out:

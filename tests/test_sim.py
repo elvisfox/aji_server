@@ -691,6 +691,119 @@ def test_device_table():
         devices.DEVICE_TABLE_BY_PART.clear()
 
 
+def test_progress_notifications():
+    """PROGRESS (mux 1) reports the bits of user data written since the open's
+    lock; Quartus shows it as the percentage of a configuration."""
+    import ajiserver.server as srv
+    from ajiserver.protocol import Reader
+    old = srv.PROGRESS_INTERVAL_S
+    srv.PROGRESS_INTERVAL_S = 0                       # every command, for the test
+    st = ServerThread()
+    try:
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+
+        def progress():
+            out = []
+            for data in c.notifications:
+                rd = Reader(data)
+                assert rd.next_block() == Cmd.PROGRESS
+                out.append(Reader(data[rd.pos:rd.blockend], single_block=True).int())
+            c.notifications.clear()
+            return out
+
+        c.lock_chain(1)
+        c.read_chain(1)
+        oid = c.open_device(1, 0, [(0, 0, USER1)])
+        c.unlock_lock(1, oid)
+        c.access_ir(oid, USER1)
+        for _ in range(3):
+            c.access_dr(oid, 64, 0x1234, False)
+        c.access_dr(oid, 64, None, True)              # read only: no user data written
+        c.transact([AjiClient.dr_cmd(oid, 64, 64, 0, batch=4)], fifo0=bytes(32))
+        assert progress() == [64, 128, 192, 448]
+        c.unlock_lock(oid, 1)                         # a new lock starts from zero
+        c.unlock_lock(1, oid)
+        c.access_dr(oid, 64, 1, False)
+        assert progress() == [64]
+        c.s.close()
+    finally:
+        srv.PROGRESS_INTERVAL_S = old
+        st.stop()
+
+
+def _dr_multiple(c, items, data: bytes, check=True):
+    """items = (open_id, length, woff, wlen, roff, rlen); data = all write data."""
+    fields = [("i", len(items)), ("i", 0)]
+    for it in items:
+        fields += [("i", v) for v in it]
+    return c.transact([(Cmd.ACCESS_DR_MULTIPLE, fields)], fifo0=data, check=check)
+
+
+def test_streamed_dr_multiple():
+    """A long ACCESS_DR_MULTIPLE write (a configuration) is shifted while it
+    arrives, with PROGRESS on the way; the other items' bits go before/after it
+    in chain order; a client that dies mid-stream leaves a usable chain."""
+    import ajiserver.server as srv
+    saved = (srv.STREAM_MIN_BYTES, srv.STREAM_CHUNK_BYTES, srv.PROGRESS_INTERVAL_S,
+             srv.STREAM_WINDOW_BYTES)
+    srv.STREAM_MIN_BYTES, srv.STREAM_CHUNK_BYTES, srv.PROGRESS_INTERVAL_S = 64, 32, 0
+    srv.STREAM_WINDOW_BYTES = 40                     # backpressure on every few packets
+    st = ServerThread()
+    fpga, hps = st.sim.devices
+    CFG = 0x002                                      # a plain (non-overlay) instruction
+    fpga.regs[CFG] = [3000, 0]                       # the "configuration" register
+    hps.regs[0b1000] = [12, 0]                       # a small register on the other TAP
+    try:
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+        c.lock_chain(1)
+        c.read_chain(1)
+        of = c.open_device(1, 0, [(0, 0, CFG)])
+        oh = c.open_device(1, 1, [(0, 0, 0b1000)])
+        c.unlock_lock(1, of)
+        c.access_ir(of, CFG)
+        c.unlock_lock(of, oh)
+        c.access_ir(oh, 0b1000)
+        c.notifications.clear()
+
+        big = random.getrandbits(2990)               # bits 5..2994 of the 3000-bit DR
+        nb = (2990 + 7) // 8
+        # items in FIFO order: small HPS item first, big FPGA item last (streamed);
+        # in chain order the FPGA (pos 0) comes first, so the HPS bits follow it.
+        _dr_multiple(c, [(oh, 12, 0, 12, 0, 0), (of, 3000, 5, 2990, 0, 0)],
+                     (0xABC).to_bytes(2, "little") + big.to_bytes(nb, "little"))
+        assert fpga.regs[CFG][1] == big << 5
+        assert hps.regs[0b1000][1] == 0xABC
+        assert len(c.notifications) >= 3            # several chunks reported
+        c.notifications.clear()
+
+        # Reverse: the small item is on the TAP shifted first.
+        big2 = random.getrandbits(3000)
+        _dr_multiple(c, [(of, 3000, 0, 12, 0, 0), (oh, 12, 0, 12, 0, 0)], bytes(2) + bytes(2))
+        hps.regs[0b1000] = [3000, 0]                 # make the HPS item the long one
+        _dr_multiple(c, [(of, 3000, 0, 3000, 0, 0), (oh, 3000, 0, 3000, 0, 0)],
+                     big2.to_bytes(375, "little") + big.to_bytes(375, "little"))
+        assert fpga.regs[CFG][1] == big2 and hps.regs[0b1000][1] == big
+
+        # Die half way through a streamed write: the chain must recover.
+        fields = [("i", 1), ("i", 0), ("i", of), ("i", 3000), ("i", 0), ("i", 3000),
+                  ("i", 0), ("i", 0)]
+        w = __import__("ajiserver.protocol", fromlist=["Writer"]).Writer()
+        w.begin_block(Cmd.ACCESS_DR_MULTIPLE)
+        for _, v in fields:
+            w.int(v)
+        c._send(0, w.getvalue())
+        c._send(4, bytes(100))                       # 100 of 375 bytes, then gone
+        c.s.close()
+        d = AjiClient("127.0.0.1", st.port, timeout=5)
+        d.lock_chain(1, 3000)
+        assert [x["idcode"] for x in d.read_chain(1, scan=True)[2]] == [FPGA, HPS]
+        d.s.close()
+    finally:
+        (srv.STREAM_MIN_BYTES, srv.STREAM_CHUNK_BYTES, srv.PROGRESS_INTERVAL_S,
+         srv.STREAM_WINDOW_BYTES) = saved
+        st.stop()
+
+
 class FakeCable:
     def __init__(self, location: str, address: int, spec: str = SPEC) -> None:
         self.location, self.address, self.spec = location, address, spec

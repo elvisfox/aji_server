@@ -110,6 +110,7 @@ class ChainController:
         # Chain-test values of the last scan, served as GET_PARAMETER_BLOCK text
         # parameters exactly as Intel's jtagserver does (see captured_text()).
         self.captured: dict[str, tuple[int, int] | None] = dict.fromkeys(CAPTURED_PARAMS)
+        self._stream: tuple | None = None   # streamed DR scan in progress (dr_stream_*)
 
     # ------------------------------------------------------------ detection
     def scan(self) -> list[Device]:
@@ -296,6 +297,54 @@ class ChainController:
         for pos, _, length, tdi in items:
             self._note_overlay(pos, length, tdi, end, ctx)
         return [(tdo >> offs[pos]) & mask(length) for pos, _, length, _ in items]
+
+    # ------------------------------------------------------------ streamed DR
+    # A long write (a bitstream) is shifted while its data arrives, so the client
+    # gets PROGRESS and a killed client stops the scan.  One item (`big`) gets its
+    # data in pieces; the others are complete.  Write-only.
+    def dr_stream_begin(self, items: list[tuple[int, object, int, int]], big: int,
+                        big_woff: int, big_wlen: int) -> None:
+        """items = (pos, wanted IR, length, tdi) as for access_dr_multi; the tdi of
+        items[big] is ignored: its bits woff..woff+wlen follow in dr_stream_data /
+        dr_stream_end, the rest of it is zero."""
+        by_pos = {}
+        for i, (pos, _, _, _) in enumerate(items):
+            self._dev(pos)
+            if pos in by_pos:
+                raise ChainError(Err.INVALID_PARAMETER, "TAP listed twice")
+            by_pos[pos] = i
+        self.ensure_ir_multi({pos: want for pos, want, _, _ in items})
+        pbig, _, blen, _ = items[big]
+        pre_v = pre_n = post_v = post_n = 0
+        for q in range(len(self.devices)):
+            if q == pbig:
+                continue
+            if q in by_pos:
+                _, _, length, tdi = items[by_pos[q]]
+                v, n = tdi & mask(length), length
+            else:
+                v, n = 0, self._dr_pad(q)
+            if q < pbig:
+                pre_v |= v << pre_n
+                pre_n += n
+            else:
+                post_v |= v << post_n
+                post_n += n
+        pre_n += big_woff                                   # zeros before the data
+        tail = blen - big_woff - big_wlen                   # zeros after it
+        self._stream = (items, (post_v << tail), post_n + tail)
+        self.e.shift_dr_begin()
+        self.e.shift_dr_more(pre_v, pre_n)
+
+    def dr_stream_data(self, tdi: int, n: int) -> None:
+        self.e.shift_dr_more(tdi, n)
+
+    def dr_stream_end(self, tdi: int, n: int, end: Tap, ctx: Ctx = None) -> None:
+        items, post_v, post_n = self._stream
+        self._stream = None
+        self.e.shift_dr_end((tdi & mask(n)) | (post_v << n), n + post_n, end)
+        for pos, _, length, tdi_i in items:
+            self._note_overlay(pos, length, tdi_i, end, ctx)
 
     # ------------------------------------------------------------ overlay tracking
     def _note_overlay(self, pos: int, length: int | None, tdi: int, end: Tap,

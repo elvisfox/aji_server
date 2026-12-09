@@ -31,6 +31,7 @@ class AjiClient:
     def __init__(self, host: str = "127.0.0.1", port: int = 1309, timeout: float = 10) -> None:
         self.s = socket.create_connection((host, port), timeout=timeout)
         self.fifo_rx: dict[int, bytearray] = {}
+        self.notifications: list[bytes] = []      # mux-1 packets (PROGRESS, OUTPUT)
         hello = Reader(self._recv_cmd(), single_block=True)
         assert hello.string() == SIGNATURE, "bad signature"
         self.server_version = hello.int()
@@ -62,8 +63,13 @@ class AjiClient:
             mux, data = self._recv_packet()
             if mux == 0:
                 return data
-            if mux >= MUX_FIFO_BASE:
-                self.fifo_rx.setdefault(mux - MUX_FIFO_BASE, bytearray()).extend(data)
+            self._other(mux, data)
+
+    def _other(self, mux: int, data: bytes) -> None:
+        if mux >= MUX_FIFO_BASE:
+            self.fifo_rx.setdefault(mux - MUX_FIFO_BASE, bytearray()).extend(data)
+        elif mux == 1:
+            self.notifications.append(data)
 
     def _send(self, mux: int, data: bytes) -> None:
         for off in range(0, len(data), MAX_PACKET):
@@ -73,9 +79,7 @@ class AjiClient:
     def fifo_take(self, n: int, index: int = 0) -> bytes:
         buf = self.fifo_rx.setdefault(index, bytearray())
         while len(buf) < n:
-            mux, data = self._recv_packet()
-            if mux >= MUX_FIFO_BASE:
-                self.fifo_rx.setdefault(mux - MUX_FIFO_BASE, bytearray()).extend(data)
+            self._other(*self._recv_packet())
         out = bytes(buf[:n])
         del buf[:n]
         return out

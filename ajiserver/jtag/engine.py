@@ -80,6 +80,25 @@ class JtagEngine:
                  end: Tap = Tap.UPDATE_DR) -> int | None:
         return self._scan(Tap.SHIFT_DR, Tap.EXIT1_DR, tdi, n, read, end)
 
+    # ---- one DR scan in pieces (streamed writes; no TDO)
+    def shift_dr_begin(self) -> None:
+        self.goto(Tap.SHIFT_DR)
+
+    def shift_dr_more(self, tdi: int, n: int) -> None:
+        """Shift n bits and stay in Shift-DR."""
+        if self.state != Tap.SHIFT_DR:
+            raise RuntimeError("shift_dr_more outside Shift-DR")
+        if n > 0:
+            self.cable.shift(tdi & mask(n), n, read=False, exit_on_last=False)
+
+    def shift_dr_end(self, tdi: int, n: int, end: Tap = Tap.UPDATE_DR) -> None:
+        """Shift the last n bits (n >= 1), leave Shift-DR on the last one."""
+        if self.state != Tap.SHIFT_DR or n <= 0:
+            raise RuntimeError("bad shift_dr_end")
+        self.cable.shift(tdi & mask(n), n, read=False, exit_on_last=True)
+        self.state = Tap.EXIT1_DR
+        self.goto(end)
+
     def run_test_idle(self, clocks: int, exit_rti: bool = False) -> None:
         self.goto(Tap.RUN_TEST_IDLE)
         if clocks:

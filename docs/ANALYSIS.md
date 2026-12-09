@@ -407,8 +407,8 @@ With `--read-budget 380`, a JIC verify through the Serial Flash Loader on the ge
 Blaster failed after ~8 s with `[Errno 60] Operation timed out` (a USB *write* timeout).
 The next session then got "47 unexpected bytes" and could not scan the chain.
 
-* **The trigger.** The verify sends ~50,000 write-only 2,108-bit scans (the flash data,
-  CRC-checked on chip) and 99 readback scans of 8,192 bits. A readback longer than the budget
+* **The trigger.** The verify sends ~50,000 write-only 2,108-bit scans to the Serial
+  Flash Loader and 99 readback scans of 8,192 bits. A readback longer than the budget
   keeps up to `read_budget` TDO bytes in flight. Following write-only traffic, 350 and
   more filled the adapter's return path and it stopped accepting writes. `tools/hwtest.py`
   (pure readback) had passed at 380, so it does not find this limit. The same pattern on
@@ -427,6 +427,35 @@ The next session then got "47 unexpected bytes" and could not scan the chain.
   - after a failed transfer the resync runs twice, 200 ms apart. Leftovers of the aborted
     write can reach the CPLD after the first one: one resync left the cable out of step in
     2 of 3 forced stalls, two resyncs in none of 7.
+
+### Progress during configuration: streamed writes (2026-12-09)
+
+The programmer GUI showed no percentage while it configured the FPGA (e.g. loading the
+Serial Flash Loader before a flash operation). With Intel's server it does.
+
+* **What Quartus sends.** A configuration is a single `ACCESS_DR_MULTIPLE` whose write data
+  is the whole bitstream: 102,871,984 bits (~12.8 MB) for a 5CEA9, 22 s on the Blaster. The
+  server used to collect all of it, then shift it out, so nothing could be reported before
+  the end.
+* **What Intel's server does.** We connected a client to Intel's JTAG server and watched its
+  notifications during a configuration. It sends `PROGRESS` (mux 1, block `9E`, one int: bits of
+  user data written since the open's lock, as `aji_register_progress_callback` defines it)
+  once per second while the data is shifted out. It also sends an empty `PING` (`FD`)
+  notification every 30 s, which clients ignore.
+* **Streaming.** An `ACCESS_DR_MULTIPLE` whose last item writes ≥ 64 KB and that reads
+  nothing now shifts that item while its data arrives, in 32 KB pieces. The bits of the
+  other items and BYPASS pads go before or after it in chain order
+  (`ChainController.dr_stream_*`, `JtagEngine.shift_dr_*`). Overlay writes and commands
+  with TDO keep the buffered path. `PROGRESS` goes out at most once per second. A client
+  that disconnects mid-stream now stops the scan at once (Test-Logic-Reset), instead of
+  keeping the chain busy for the rest of the bitstream.
+* **Backpressure.** With streaming alone, the GUI still stopped at 4%. Quartus had sent all
+  12.8 MB in ~2 s, into the server's FIFO buffer, and its client only passes `PROGRESS` on
+  to the GUI while it is still sending. While a streamed write runs, the FIFO now stops
+  accepting data 512 KB ahead of the scan, and TCP holds the client back. Configuration time
+  is unchanged (22 s), and the GUI shows the percentage. The limit applies only while the
+  consuming command runs: a command's data can arrive before the command packet, so a
+  limit at other times could deadlock.
 
 ### Where an Examine's time goes; FTDI latency timer (2026-12-09)
 
@@ -526,12 +555,10 @@ emulated in software there.
    scope are inferred from client behaviour, not from Intel's server code. If a Quartus
    tool reports "Instruction claimed" or "in use" where Intel's server wouldn't, revisit
    `claims.may_access` / `open_conflict`.
-4. **Large streaming DR** (bitstream programming via `AJI_PACK_STREAM`): the whole
-   write buffer is collected before the scan runs. It should execute incrementally,
-   send `PROGRESS` notifications on mux 1, and stop when the client disconnects. Until
-   then, a client killed during programming keeps the chain busy for the rest of its
-   bitstream (~12 s for a 5CEA9), and other clients get `CHAIN_IN_USE`. Programming throughput is bounded by
-   Python + USB-Blaster v1 (~6 Mbit/s raw byte-shift, much less with read-back).
+4. **Large streaming DR:** solved for `ACCESS_DR_MULTIPLE`, which Quartus uses for
+   configurations (see 4a, "Progress during configuration"). A long single `ACCESS_DR`
+   or one that also reads is still collected before the scan runs. Programming throughput is
+   bounded by Python + USB-Blaster v1 (~4.7 Mbit/s for a configuration).
 5. **Error-batch semantics:** the skip-after-error behaviour is inferred from the client.
    Confirm it with a packet capture against a real jtagd (look at the `-vv` trace format).
 6. **Blocker info** is sent with `CHAIN_IN_USE` and `CHAINS_CLAIMED`. Quartus shows it.

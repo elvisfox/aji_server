@@ -9,7 +9,7 @@ Clients built on `intel/libaji_client`, and Quartus itself, connect to it over T
 genuine and clone USB-Blasters and Cyclone V (5CEFA9) boards, with the server on Windows
 and on macOS (Quartus connecting over the network). The following work:
 - `jtagconfig -n`, including the SLD hub nodes;
-- SOF loading;
+- SOF loading, with the programmer's progress percentage;
 - JIC programming and verification through Quartus' Serial Flash Loader;
 - System Console, using In-System Sources & Probes;
 - SignalTap capture;
