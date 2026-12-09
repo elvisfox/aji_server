@@ -4,7 +4,7 @@ Puts every TAP into BYPASS and shifts random data through DR; TDO must equal
 TDI delayed by the number of TAPs.  Sweeps the read pipeline depth to find
 what the adapter (genuine or clone) tolerates.
 
-    python tools/hwtest.py [--budgets 63,126,256] [--bits 8192] [--rounds 20]
+    python tools/hwtest.py [--blaster SERIAL|LOCATION] [--budgets 63,126,256] [--bits 8192]
 """
 from __future__ import annotations
 
@@ -16,15 +16,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ajiserver.cable.ftdi_usb import FtdiUsbTransport  # noqa: E402
+from ajiserver.cable.ftdi_usb import FtdiUsbTransport, find_blasters  # noqa: E402
 from ajiserver.cable.usb_blaster import UsbBlasterCable  # noqa: E402
 from ajiserver.chain import ChainController  # noqa: E402
 from ajiserver.jtag.engine import JtagEngine, mask  # noqa: E402
 from ajiserver.jtag.tap import Tap  # noqa: E402
 
 
-def run(budget: int, bits: int, rounds: int) -> tuple[bool, float]:
-    cable = UsbBlasterCable(FtdiUsbTransport(timeout_s=1.0), read_budget=budget)
+def run(budget: int, bits: int, rounds: int, location: str) -> tuple[bool, float]:
+    cable = UsbBlasterCable(FtdiUsbTransport(location=location, timeout_s=1.0),
+                            read_budget=budget)
     e = JtagEngine(cable)
     e.init()
     try:
@@ -55,9 +56,14 @@ def main() -> None:
     p.add_argument("--budgets", default="62,63,64,96,126,128,192,256")
     p.add_argument("--bits", type=int, default=8192)
     p.add_argument("--rounds", type=int, default=20)
+    p.add_argument("--blaster", help="serial number or USB location (default: first found)")
     a = p.parse_args()
+    found = [b for b in find_blasters() if a.blaster is None or b.matches(a.blaster)]
+    if not found:
+        sys.exit("no matching USB-Blaster")
+    print(f"testing {found[0]}")
     for b in (int(x) for x in a.budgets.split(",")):
-        ok, kbps = run(b, a.bits, a.rounds)
+        ok, kbps = run(b, a.bits, a.rounds, found[0].location)
         print(f"budget {b:4d}: {'OK  ' if ok else 'FAIL'} {kbps:8.1f} kbit/s read", flush=True)
 
 

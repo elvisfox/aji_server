@@ -75,15 +75,24 @@ def test_single_unknown_irlen_deduced():
 
 # --------------------------------------------------------------------------- server level
 class ServerThread:
-    def __init__(self, spec: str = SPEC) -> None:
-        self.ctrl, self.sim = make_ctrl(spec)
-        self.sim.devices[0].regs[USER1] = [64, 0]
+    """Server on a random port.  One simulated cable per spec (chain ids 1, 2, ...);
+    self.ctrl / self.sim are the first one's."""
+
+    def __init__(self, spec: str = SPEC, *more_specs: str) -> None:
+        self.ctrls, self.sims = [], []
+        for sp in (spec, *more_specs):
+            ctrl, sim = make_ctrl(sp)
+            sim.devices[0].regs[USER1] = [64, 0]
+            self.ctrls.append(ctrl)
+            self.sims.append(sim)
+        self.ctrl, self.sim = self.ctrls[0], self.sims[0]
         self.loop = asyncio.new_event_loop()
         ready = threading.Event()
 
         def run() -> None:
             asyncio.set_event_loop(self.loop)
-            state = ServerState([HwChain(1, self.ctrl, port="SIM-0")])
+            state = ServerState([HwChain(i + 1, c, port=f"SIM-{i}")
+                                 for i, c in enumerate(self.ctrls)])
 
             async def start():
                 async def on(r, w):
@@ -456,6 +465,161 @@ def test_impossible_fifo_length_does_not_hang():
         assert c.access_ir(oid, 0x006) == 0b01           # still in sync
         assert c.access_dr(oid, 32, None, True) == FPGA
         c.s.close()
+    finally:
+        st.stop()
+
+
+def test_two_cables_are_independent():
+    """Two cables = two chains: listed by GET_HARDWARE, scanned separately, locked
+    separately, and an open on one chain cannot touch the other."""
+    other = 0x02B140DD                                       # 5CEA9, irlen 10
+    st = ServerThread(SPEC, f"{other:#x}")
+    try:
+        a = AjiClient("127.0.0.1", st.port, timeout=5)
+        b = AjiClient("127.0.0.1", st.port, timeout=5)
+        hw = a.get_hardware()
+        assert [(h["chain_id"], h["port"]) for h in hw] == [(1, "SIM-0"), (2, "SIM-1")]
+
+        a.lock_chain(1)
+        b.lock_chain(2, timeout=0)                           # chain 1's lock doesn't block 2
+        assert [d["idcode"] for d in a.read_chain(1, scan=True)[2]] == [FPGA, HPS]
+        assert [d["idcode"] for d in b.read_chain(2, scan=True)[2]] == [other]
+        oa = a.open_device(1, 0, [(0, 0, USER1)])
+        ob = b.open_device(2, 0, [(0, 0, USER1)])
+        a.unlock_lock(1, oa)
+        b.unlock_lock(2, ob)
+
+        # Same TAP position and instruction on both chains, different data.
+        a.access_ir(oa, USER1)
+        b.access_ir(ob, USER1)
+        a.access_dr(oa, 64, 0x1111, False)
+        b.access_dr(ob, 64, 0x2222, False)
+        assert st.sims[0].devices[0].regs[USER1][1] == 0x1111
+        assert st.sims[1].devices[0].regs[USER1][1] == 0x2222
+        assert a.access_dr(oa, 64, 0, True) == 0x1111
+        assert b.access_dr(ob, 64, 0, True) == 0x2222
+
+        # Exclusive claims are per chain: the same claim on the other chain is fine.
+        a.unlock_lock(oa, 1)
+        excl = a.open_device(1, 0, [(0, 0, 0x002)], app="pgm")
+        b.unlock_lock(ob, 2)
+        assert b.open_device(2, 0, [(0, 0, 0x002)], app="pgm")
+
+        # Chain id and open id from different chains don't mix.
+        try:
+            a.unlock_lock(1, ob)
+            raise AssertionError("another client's open accepted")
+        except AjiError as e:
+            assert e.code == Err.INVALID_OPEN_ID
+        oa2 = a.open_device(1, 1, [(0, 0, 0b1110)])
+        try:
+            b.unlock_lock(2, oa2)
+            raise AssertionError("open of another chain accepted")
+        except AjiError as e:
+            assert e.code == Err.INVALID_OPEN_ID
+        a.close_device(excl)
+
+        # A client holding both chains' locks; closing it frees both.
+        a.unlock_chain(1)
+        b.unlock_chain(2)
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+        c.lock_chain(1)
+        c.lock_chain(2)
+        try:
+            a.lock_chain(2, timeout=0)
+            raise AssertionError("chain 2 lock not held")
+        except AjiError as e:
+            assert e.code == Err.CHAIN_IN_USE
+        c.s.close()
+        a.lock_chain(1, timeout=2000)
+        a.lock_chain(2, timeout=2000)
+        a.s.close()
+        b.s.close()
+    finally:
+        st.stop()
+
+
+def test_two_cables_run_concurrently():
+    """Long scans on two chains from two clients both finish and stay correct
+    (each chain has its own worker thread)."""
+    st = ServerThread(SPEC, SPEC)
+    for sim in st.sims:
+        sim.devices[0].regs[USER1] = [4000, 0]
+    errors = []
+
+    def worker(chain_id: int) -> None:
+        try:
+            c = AjiClient("127.0.0.1", st.port, timeout=20)
+            c.lock_chain(chain_id)
+            c.read_chain(chain_id, scan=True)
+            oid = c.open_device(chain_id, 0, [(0, 0, USER1)])
+            c.unlock_lock(chain_id, oid)
+            c.access_ir(oid, USER1)
+            prev = 0
+            for _ in range(5):
+                v = random.getrandbits(4000)
+                c.access_dr(oid, 4000, v, False)
+                got = c.access_dr(oid, 4000, prev, True)
+                assert got == v, f"chain {chain_id}: data mismatch"
+                prev = got
+            c.s.close()
+        except Exception as e:                       # noqa: BLE001
+            errors.append(e)
+
+    try:
+        ts = [threading.Thread(target=worker, args=(i,)) for i in (1, 2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(60)
+        assert not errors, errors
+    finally:
+        st.stop()
+
+
+def test_autoscan_rescans_idle_chain():
+    """READ_CHAIN with autoscan rescans (with Test-Logic-Reset) a chain no one has
+    a device open on, so an FPGA reconfigured behind the server's back gets its
+    SLD hub reset.  Tag stays if nothing changed; no rescan while devices are open."""
+    st = ServerThread()
+    try:
+        a = AjiClient("127.0.0.1", st.port, timeout=5)
+        b = AjiClient("127.0.0.1", st.port, timeout=5)
+        a.lock_chain(1)
+        tag, _, devs = a.read_chain(1)                      # autoscan=1, first scan
+        assert [d["idcode"] for d in devs] == [FPGA, HPS]
+        # Per-position DEFINE_DEVICE survives rescans.
+        a.transact([(Cmd.DEFINE_DEVICE, [("i", 1), ("i", 1), ("i", HPS), ("i", 4), ("i", 0),
+                                         ("i", 0), ("i", 0), ("s", "MyDAP")])])
+        tag = a.read_chain(1, scan=True)[0]
+
+        clocks = st.sim.clocks
+        tag2, _, devs = a.read_chain(1)
+        assert st.sim.clocks - clocks > 1000, "idle chain not rescanned"
+        assert st.sim.state.name == "RUN_TEST_IDLE" and st.sim.devices[0].ir == 0x006
+        assert tag2 == tag and devs[1]["name"] == "MyDAP"
+
+        oid = a.open_device(1, 0, [(0, 0, USER1)])          # an open: hands off
+        clocks = st.sim.clocks
+        assert a.read_chain(1)[0] == tag
+        assert st.sim.clocks == clocks
+        a.close_device(oid)
+
+        st.sim.devices[0].idcode = 0x02B140DD               # board swapped
+        tag3, _, devs = a.read_chain(1)
+        assert tag3 != tag and devs[0]["idcode"] == 0x02B140DD
+        a.unlock_chain(1)
+
+        # Another client's open also blocks the rescan.
+        b.lock_chain(1)
+        ob = b.open_device(1, 0, [(0, 0, USER1)])
+        b.unlock_chain(1)
+        a.lock_chain(1)
+        clocks = st.sim.clocks
+        a.read_chain(1)
+        assert st.sim.clocks == clocks
+        a.s.close()
+        b.s.close()
     finally:
         st.stop()
 

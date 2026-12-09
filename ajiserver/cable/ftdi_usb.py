@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
 
@@ -27,11 +28,56 @@ RESET_SIO, PURGE_RX, PURGE_TX = 0, 1, 2
 FTDI_INDEX = 1                      # interface A
 
 
+def usb_location(dev) -> str:
+    """Physical USB location, e.g. '1-1.4.2' (bus 1, then the port at each hub level).
+    Stable across replugging into the same socket, unlike the device address."""
+    ports = getattr(dev, "port_numbers", None)
+    if ports:
+        return f"{dev.bus}-" + ".".join(str(p) for p in ports)
+    return f"{dev.bus}-@{dev.address}"          # backend without port paths
+
+
+@dataclass
+class BlasterInfo:
+    location: str
+    serial: str          # "" if unreadable; not unique: clones copy the genuine 91d28408
+    product: str
+    bcd_device: int
+
+    def matches(self, sel: str) -> bool:
+        return sel in (self.location, self.serial)
+
+    def __str__(self) -> str:
+        return f"{self.product or 'USB-Blaster'} serial {self.serial or '?'} at {self.location}"
+
+
+def _sort_key(dev) -> tuple:
+    return (dev.bus, tuple(getattr(dev, "port_numbers", None) or ()), dev.address)
+
+
+def find_blasters(vid: int = VID_ALTERA, pid: int = PID_USB_BLASTER) -> list[BlasterInfo]:
+    """All attached USB-Blasters, in a stable order (by bus and port path)."""
+    import usb.core
+    out = []
+    for dev in sorted(usb.core.find(find_all=True, idVendor=vid, idProduct=pid) or [],
+                      key=_sort_key):
+        def attr(name: str) -> str:
+            try:
+                return getattr(dev, name) or ""
+            except (usb.core.USBError, ValueError, NotImplementedError):
+                return ""                       # no permission / not bound on Windows
+        out.append(BlasterInfo(usb_location(dev), attr("serial_number"), attr("product"),
+                               dev.bcdDevice))
+    return out
+
+
 class FtdiUsbTransport:
     def __init__(self, vid: int = VID_ALTERA, pid: int = PID_USB_BLASTER,
-                 serial: str | None = None, latency_ms: int = 2,
-                 timeout_s: float = 2.0) -> None:
-        self.vid, self.pid, self.serial = vid, pid, serial
+                 serial: str | None = None, location: str | None = None,
+                 latency_ms: int = 2, timeout_s: float = 2.0) -> None:
+        """Opens the Blaster at USB `location` (see usb_location), else the one
+        with `serial`, else the first one found."""
+        self.vid, self.pid, self.serial, self.location = vid, pid, serial, location
         self.latency_ms = latency_ms
         self.timeout_s = timeout_s
         self.dev = None
@@ -42,11 +88,14 @@ class FtdiUsbTransport:
     def open(self) -> None:
         import usb.core                          # pyusb, imported lazily
         kw = {"idVendor": self.vid, "idProduct": self.pid}
-        if self.serial:
+        if self.location:
+            kw["custom_match"] = lambda d: usb_location(d) == self.location
+        elif self.serial:
             kw["serial_number"] = self.serial
         dev = usb.core.find(**kw)
         if dev is None:
-            raise RuntimeError(f"USB-Blaster {self.vid:04x}:{self.pid:04x} not found "
+            which = self.location or self.serial or f"{self.vid:04x}:{self.pid:04x}"
+            raise RuntimeError(f"USB-Blaster {which} not found "
                                "(is it bound to WinUSB/libusbK?)")
         try:
             dev.set_configuration()
@@ -57,7 +106,8 @@ class FtdiUsbTransport:
         self._ctrl(SIO_SET_LATENCY, self.latency_ms)
         self._ctrl(SIO_SET_BITMODE, 0x0000)       # bit-bang off: plain FIFO mode
         self.purge()
-        log.info("USB-Blaster opened (bus %s addr %s)", dev.bus, dev.address)
+        log.info("USB-Blaster opened at %s (bus %s addr %s)", usb_location(dev), dev.bus,
+                 dev.address)
 
     def close(self) -> None:
         if self.dev is not None:

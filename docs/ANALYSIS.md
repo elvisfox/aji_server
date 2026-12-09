@@ -358,6 +358,42 @@ even with no other client attached. This is most likely the bringup design reset
 CPU that has been halted for a long time (e.g. a watchdog); halts last much longer over
 Wi-Fi. Unverified, and debugging still works.
 
+### Two cables at once (macOS server, Quartus 25.1 on Windows, 2026-12-09)
+
+Two USB-Blasters on the Mac: `USB-0` at USB location `1-1.4.2` is the old clone (serial
+`8aBJHJIN`, bcdDevice 6.00), wired to a 5CEFA9 board with configuration flash; `USB-1` at
+`1-1.4.3` is a genuine Terasic Blaster (serial `91d28408`, bcdDevice 4.00), wired to an
+identical board without flash. One server process serves both: each cable is an `HwChain`
+with its own id, lock, worker thread and per-client contexts, so the two chains run in
+parallel and share nothing but the TCP listener.
+
+| Test | Result |
+|---|---|
+| `jtagconfig -n` | `USB-Blaster on <mac> [USB-0]` and `[USB-1]`, each with its 5CEA9 and hub nodes |
+| SOF load on both at once (two `quartus_pgm`) | Both OK, 27 / 28 s (one alone: ~25 s) |
+| SignalTap capture on both at once | Both OK, 3-4 s, full 1024-sample buffers |
+| JIC verify via SFL on `USB-0` while a SOF loads on `USB-1` | Both OK, 63 s / 27 s |
+| JIC verify on `USB-1` (no flash) | Quartus: "Can't recognize silicon ID" (expected); no server errors |
+| `tools/reconfig.py --chain 1` | Only the `USB-0` board reboots (from flash, into blinky); `USB-1` keeps running |
+| Parallel SOF + SignalTap with `jtagconfig -n` looping alongside | All OK |
+| `tools/hwtest.py --blaster` on each | Both clean at budgets 63-256. At 380 the clone timed out and the genuine one passed |
+
+Notes:
+* Cables are identified by USB location (bus + port path), not by serial: the genuine
+  Blaster here reports `91d28408`, the serial clones commonly copy. Names `USB-n` follow
+  the location order.
+* **Rescan on autoscan (bug found and fixed).** After `reconfig.py` rebooted the `USB-0` FPGA
+  from flash, `jtagconfig` listed no design hash or hub nodes for it, though the design
+  was running; a server restart made them reappear. The server scanned a chain only once, so
+  after the FPGA reconfigured behind its back (nCONFIG, boot from flash, power cycle) no
+  Test-Logic-Reset reached the TAP, and the new design's SLD hub returned garbage until
+  one did. `READ_CHAIN` with autoscan now rescans (which resets the TAPs) whenever no client has a
+  device open on the chain; the chain tag changes only if the device list did. With
+  opens present the chain is left alone, since a reset would destroy their IR / overlay state.
+  Covered by `test_autoscan_rescans_idle_chain`.
+* The first `hwtest.py` run on a just-attached cable once failed ("got 1 of 63 bytes"); it
+  did not recur. The server recovers from such a failure on the next command.
+
 ---
 
 ## 5. Risks and open items (in priority order)
@@ -383,6 +419,8 @@ Wi-Fi. Unverified, and debugging still works.
 5. **Error-batch semantics:** the skip-after-error behaviour is inferred from the client.
    Confirm it with a packet capture against a real jtagd (look at the `-vv` trace format).
 6. **Blocker info** is sent with `CHAIN_IN_USE` and `CHAINS_CLAIMED`. Quartus shows it.
-7. Hot-plug and multiple cables (one `HwChain` per cable), the `JtagClock` parameter, `WATCH_DATA`
-   and `ADD/REMOVE_HARDWARE` are not implemented.
+7. Multiple cables work (see 4a). Cables are found at startup only: hot-plug (rescan
+   and `ADD/REMOVE_HARDWARE`), the `JtagClock` parameter and `WATCH_DATA` are not implemented.
+   An unplugged cable's chain should return `BAD_HARDWARE` until the server restarts (untested).
+   A board swapped or power-cycled behind a cable is picked up by the next autoscan.
 8. ANY_SEQUENCE is fully bit-banged. Long TMS=0 runs could use byte-shift.

@@ -1,12 +1,13 @@
 # pyajiserver: Intel JTAG Server (AJI) protocol server for USB-Blaster
 
-A Python replacement for Quartus' `jtagserver`/`jtagd` that drives a USB-Blaster (v1).
+A Python replacement for Quartus' `jtagserver`/`jtagd` that drives USB-Blasters (v1),
+one or several at once.
 Clients built on `intel/libaji_client`, and Quartus itself, connect to it over TCP
 (port 1309 by default).
 
 **Status: early, but working on real hardware.** Tested with Quartus 22.1std and 25.1std,
-a USB-Blaster clone and a Cyclone V (5CEFA9), with the server on Windows and on macOS
-(Quartus connecting over the network). The following work:
+genuine and clone USB-Blasters and Cyclone V (5CEFA9) boards, with the server on Windows
+and on macOS (Quartus connecting over the network). The following work:
 - `jtagconfig -n`, including the SLD hub nodes;
 - SOF loading;
 - JIC programming and verification through Quartus' Serial Flash Loader;
@@ -15,6 +16,7 @@ a USB-Blaster clone and a Cyclone V (5CEFA9), with the server on Windows and on 
 - In-System Memory Content Editor;
 - Nios V debugging (Intel OpenOCD + GDB);
 - several tools at once;
+- several USB-Blasters at once (`USB-0`, `USB-1`, ...), each running independently;
 - running as the local server on port 1309;
 - remote access with MD5 password authentication.
 
@@ -25,18 +27,27 @@ See `docs/ANALYSIS.md` for the protocol write-up, design, hardware results and o
 ```
 git clone --recursive <this repo>      # or: git submodule update --init  (references only)
 pip install pyusb                      # + bind the USB-Blaster to WinUSB with Zadig on Windows
-python -m ajiserver -v                 # USB-Blaster on 127.0.0.1:1309 (replaces Quartus' server)
+python -m ajiserver -v                 # all USB-Blasters on 127.0.0.1:1309 (replaces Quartus' server)
+python -m ajiserver --list             # attached Blasters: USB-n name, USB location, serial
+python -m ajiserver --blaster 1-1.4.2  # serve only some (serial or USB location; repeatable)
 python -m ajiserver --port 13090 --password X -v    # side by side with Quartus' own server
 jtagconfig --addserver 127.0.0.1:13090 X            # ...and register it with Quartus
 python -m ajiserver --cable sim --port 13090 -v     # no hardware: simulated Blaster + chain
+python -m ajiserver --cable sim --sim-chain 0x02d020dd --sim-chain 0x02b140dd   # two of them
 python tools/aji_client.py 127.0.0.1:13090          # jtagconfig-like probe
 python tools/reconfig.py 127.0.0.1:13090            # PULSE_NCONFIG: reboot the FPGA from flash
-python tools/hwtest.py                 # USB-Blaster read-path stress test (server stopped)
+python tools/hwtest.py [--blaster SEL]  # USB-Blaster read-path stress test (server stopped)
 python tests/test_sim.py               # or: python -m pytest tests -q
 ```
 
 If reads time out with your adapter, lower `--read-budget` (default 192). Clones drop data
 when too many TDO bytes are in flight.
+
+Each cable becomes its own chain (chain id 1, 2, ...) named `USB-n` by its position in
+`--list`. The list is ordered by physical USB location, so a cable keeps its name as long as
+it stays in the same socket. Select cables by location rather than serial: serials are not
+unique (`91d28408` is used by genuine Blasters and copied by clones). A cable that fails to
+open is logged and skipped.
 
 ## Layout
 

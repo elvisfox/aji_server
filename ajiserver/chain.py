@@ -86,6 +86,9 @@ class ChainController:
         self.overlay_ir: dict[int, int] = {}                 # pos -> overlay instruction
         self.overlaid_ir: dict[int, set[int]] = {}           # pos -> overlaid instructions
         self.defined: dict[int, tuple[int, str, int]] = {}   # idcode -> (irlen, name, features)
+        # DEFINE_DEVICE for one position: pos -> (idcode, irlen, name, features).
+        # Kept across rescans while that position still has the same IDCODE.
+        self.pos_defined: dict[int, tuple[int, int, str, int]] = {}
 
     # ------------------------------------------------------------ detection
     def scan(self) -> list[Device]:
@@ -127,6 +130,9 @@ class ChainController:
             feats = int(DevFeat.POSSIBLE_HUB) if hub else 0
             if idc is not None and idc in self.defined:
                 irlen, name, feats = self.defined[idc]
+            pd = self.pos_defined.get(len(devs))
+            if pd is not None and pd[0] == (idc or 0):
+                irlen, name, feats = pd[1], pd[2] or name, pd[3]
             devs.append(Device(idc, irlen or 0, name, feats))
         unknown = [d for d in devs if not d.irlen]
         known = sum(d.irlen for d in devs)
@@ -159,6 +165,7 @@ class ChainController:
             raise ChainError(39)
         d = self.devices[position]
         d.irlen, d.name, d.features = irlen, name or d.name, features
+        self.pos_defined[position] = (d.aji_idcode, irlen, name, features)
 
     # ------------------------------------------------------------ helpers
     def _dev(self, pos: int) -> Device:

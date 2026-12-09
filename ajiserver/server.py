@@ -519,11 +519,20 @@ class Session:
         chain = self.chain(rd.int())
         client_tag = rd.int()
         autoscan = rd.int() if rd.remaining() >= 4 else 0
-        if force or (chain.tag == 0 and autoscan):
+        # Autoscan also rescans a chain nobody has a device open on: the FPGA may
+        # have reconfigured behind our back (nCONFIG, boot from flash, power cycle).
+        # Its SLD hub then answers only after a Test-Logic-Reset, which the scan
+        # does; without it jtagconfig lists no hub.  Opens hold IR / overlay state
+        # a reset would destroy, so leave the chain alone while there are any.
+        idle = not any(o.chain is chain for o in self.state.opens.values())
+        if force or (autoscan and (chain.tag == 0 or (idle and chain.held_by(self)))):
             if not chain.held_by(self):
                 return Err.NOT_LOCKED
+            before = [(d.idcode, d.irlen, d.name, d.features) for d in chain.ctrl.devices]
             await chain.run(chain.ctrl.scan)
-            chain.tag = self.state.new_tag()
+            after = [(d.idcode, d.irlen, d.name, d.features) for d in chain.ctrl.devices]
+            if force or chain.tag == 0 or after != before:
+                chain.tag = self.state.new_tag()        # clients drop cached device info
             self._touched.add(chain)
         if chain.tag == 0:
             return Err.CHAIN_NOT_CONFIGURED
