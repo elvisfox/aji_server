@@ -486,6 +486,11 @@ emulated in software there.
    Confirm it with a packet capture against a real jtagd (look at the `-vv` trace format).
 6. **Blocker info** is sent with `CHAIN_IN_USE` and `CHAINS_CLAIMED`. Quartus shows it.
 7. Multiple cables and hot-plug work (see 4a). Not implemented: `ADD/REMOVE_HARDWARE`
-   (clients adding cables by hand), the `JtagClock` parameter and `WATCH_DATA`.
+   (clients adding cables by hand) and `WATCH_DATA`.
    A board swapped or power-cycled behind a cable is picked up by the next autoscan.
-8. ANY_SEQUENCE is fully bit-banged. Long TMS=0 runs could use byte-shift.
+8. **`JtagClock`:** `GET_PARAMETER` returns a fixed 6 MHz, and `SET_PARAMETER` stores the
+   value without applying it. Intel's jtagserver 25.1 answers `GET_PARAMETER JtagClock` on a
+   USB-Blaster with an error (and `jtagconfig --debug` then prints no clock line). The GUI and
+   the tools work either way. Consider matching Intel (error), or implementing a real clock
+   divider.
+9. ANY_SEQUENCE is fully bit-banged. Long TMS=0 runs could use byte-shift.
