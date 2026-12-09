@@ -99,8 +99,9 @@ class HwChain:
                 self.on_error()                 # maybe unplugged: let hot-plug look now
             try:                                # resync cable + TAP state for next time
                 await loop.run_in_executor(self.executor, self.ctrl.recover)
-            except Exception:                   # noqa: BLE001
-                log.exception("recovery failed")
+            except Exception as e2:             # noqa: BLE001 - e.g. cable unplugged
+                log.warning("chain %d [%s]: recovery failed: %s", self.id, self.port, e2)
+                log.debug("recovery failure details", exc_info=True)
             raise ChainError(Err.BAD_HARDWARE, str(e)) from e
 
     def held_by(self, session: "Session") -> bool:
