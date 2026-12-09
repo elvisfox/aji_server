@@ -6,7 +6,7 @@ import asyncio
 import logging
 import sys
 
-from .cable.usb_blaster import READ_BUDGET, UsbBlasterCable
+from .cable.usb_blaster import MAX_READ_BUDGET, READ_BUDGET, UsbBlasterCable
 from .chain import ChainController
 from .jtag.engine import JtagEngine
 from .protocol import DEFAULT_PORT
@@ -106,8 +106,9 @@ def main() -> None:
                         "and examples/device_table.tsv); the vendor's programmer GUI "
                         "needs its own names to recognise a device")
     p.add_argument("--read-budget", type=int, default=READ_BUDGET,
-                   help="max TDO bytes in flight (default %(default)s; lower it if reads "
-                        "time out, genuine Blasters tolerate up to ~380)")
+                   help="max TDO bytes in flight (default %(default)s, max "
+                        f"{MAX_READ_BUDGET}; clones may drop data above ~300, keep them "
+                        "at the default; lower it if reads time out or come back wrong)")
     p.add_argument("--sim-chain", action="append", metavar="SPEC",
                    help="simulated TAPs, position 0 (nearest TDO) first; repeat for "
                         f"several simulated cables (default {DEFAULT_SIM_CHAIN})")
@@ -133,6 +134,8 @@ def main() -> None:
         except (OSError, ValueError) as e:
             p.error(f"--device-table: {e}")
         log.info("device table: %d entries from %s", n, args.device_table)
+    if not 1 <= args.read_budget <= MAX_READ_BUDGET:
+        p.error(f"--read-budget must be 1..{MAX_READ_BUDGET}: above that Blasters stall")
     if args.poll <= 0:
         p.error("--poll must be > 0 (use --no-hotplug to disable hot-plug)")
     try:

@@ -401,6 +401,33 @@ Notes:
   per cable clean, 5 normal runs per cable clean (clone up to budget 256, genuine up to 380),
   and `jtagconfig -n` as the first thing touching both freshly reset cables through the server is OK.
 
+### Read budget 380 stalls a flash verify; recovery after a stall (2026-12-09)
+
+With `--read-budget 380`, a JIC verify through the Serial Flash Loader on the genuine
+Blaster failed after ~8 s with `[Errno 60] Operation timed out` (a USB *write* timeout).
+The next session then got "47 unexpected bytes" and could not scan the chain.
+
+* **The trigger.** The verify sends ~50,000 write-only 2,108-bit scans (the flash data,
+  CRC-checked on chip) and 99 readback scans of 8,192 bits. A readback longer than the budget
+  keeps up to `read_budget` TDO bytes in flight. Following write-only traffic, 350 and
+  more filled the adapter's return path and it stopped accepting writes. `tools/hwtest.py`
+  (pure readback) had passed at 380, so it does not find this limit. The same pattern on
+  BYPASS: 192, 256 and 320 ran clean for 20 s; 350, 372 and 380 stalled within 5 s. Two
+  verifies through the server at 320 passed. `--read-budget` is now limited to 320, and the
+  default stays 192. Clones lose data from ~300, so keep them at the default.
+* **Speed.** The verify ran at the same speed at 192 and 320: its time goes into the writes.
+  A full Examine (read-out) of the 16 MB flash is 65,536 readbacks of 2,108 bits, one per
+  network round trip: 15.4 min over Wi-Fi (~14 ms per scan).
+* **Recovery (bug found and fixed).** After a failed transfer, the cable only purged the FTDI
+  FIFOs. The CPLD could still be inside a shift block and take the next commands as shift
+  data. The result was stray TDO bytes, and the TAP reset meant to fix things was lost. The
+  transport silently dropped surplus bytes, so later reads were misaligned. Now:
+  - a surplus is an error ("out of sync");
+  - a resync sends 64 idle bytes, then drains until the adapter is quiet;
+  - after a failed transfer the resync runs twice, 200 ms apart. Leftovers of the aborted
+    write can reach the CPLD after the first one: one resync left the cable out of step in
+    2 of 3 forced stalls, two resyncs in none of 7.
+
 ### Programmer GUI: chain-test parameters and device names (2026-12-09)
 
 `jtagconfig` and `quartus_pgm -a` worked, but the Quartus 25.1 programmer GUI's Auto

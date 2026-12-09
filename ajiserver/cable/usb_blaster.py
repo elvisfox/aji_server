@@ -23,8 +23,14 @@ Writes are batched, and TDO reads are pipelined: requests are allowed to pile
 up until ``read_budget`` bytes are outstanding, then the host collects them.
 The budget is a hard cap.  On a clone adapter, ~305-320 bytes outstanding made
 the adapter silently drop a byte, while 256 survived long stress runs
-(tools/hwtest.py).  If a read fails, everything queued is thrown away and the
-FIFOs are purged, so the next operation starts in sync.
+(tools/hwtest.py).  A genuine Blaster passed hwtest at 380, but stalled (USB
+write timeout) at 350+ in a flash verify: write-only scans, then long reads.
+320 held there, so the server refuses budgets above MAX_READ_BUDGET (320).
+That is a limit for genuine adapters only: clones may lose data above ~300, so
+keep them at the default (192) or below 256.
+
+If a transfer fails, everything queued is thrown away and the CPLD is resynced
+(twice, see _discard), so the next operation starts in step.
 """
 from __future__ import annotations
 
@@ -46,6 +52,7 @@ SHIFT = 0x80
 
 SHIFT_MAX = 63              # bytes per shift block (6-bit count)
 READ_BUDGET = 192           # TDO bytes allowed in flight; see module docstring
+MAX_READ_BUDGET = 320       # genuine Blasters stall from ~350; clones may drop bytes above ~300
 WRITE_CHUNK = 4096          # flush queued writes at this size when nothing is pending
 IDLE = OE | NCE | NCS       # outputs enabled, AS-interface selects inactive, TCK low
 
@@ -56,6 +63,7 @@ class Transport(Protocol):
     def write(self, data: bytes) -> None: ...
     def read(self, n: int) -> bytes: ...
     def purge(self) -> None: ...
+    def drain(self) -> int: ...
 
 
 class _Reads:
@@ -107,14 +115,18 @@ class UsbBlasterCable:
     # ------------------------------------------------------------ lifecycle
     def init(self) -> None:
         self.t.open()
+        self._resync()
+
+    def _resync(self) -> None:
+        """Bring the CPLD back to a byte boundary we know.  It may be inside a
+        shift block (from a previous user, or a transfer that failed half way)
+        and expect up to 63 more data bytes.  Feeding it 64 idle pin bytes
+        completes any such block, after which they are plain "TCK low" bytes.
+        Whatever TDO that produced is then discarded."""
         self.t.purge()
-        # The CPLD may still be inside a shift block from a previous user and
-        # expect up to 63 more data bytes.  Feeding it 64 idle pin bytes
-        # completes any such block, after which they are plain "TCK low" bytes.
-        # Whatever TDO that produced is then discarded.
         self.t.write(bytes([IDLE]) * 64)
         time.sleep(0.01)
-        self.t.purge()
+        self.t.drain()
         self.pins = IDLE
 
     def close(self) -> None:
@@ -147,14 +159,20 @@ class UsbBlasterCable:
             raise
 
     def _discard(self) -> None:
+        """After a failed transfer: drop everything queued and resync, or the
+        CPLD may take our next commands as the rest of a shift block (seen as
+        "unexpected bytes" and a chain that no longer scans).  After a write
+        timeout, data of the aborted transfer can still reach the CPLD after a
+        first resync, so wait and resync again (on hardware: one resync left the
+        cable out of step in 2 of 3 stalls, two resyncs in none of 7)."""
         self.out.clear()
         self.reads.reset()
         try:
-            self.t.purge()
-            time.sleep(0.01)
-            self.t.purge()
+            self._resync()
+            time.sleep(0.2)
+            self._resync()
         except Exception as e:                  # noqa: BLE001 - e.g. cable unplugged
-            log.warning("USB-Blaster purge failed: %s", e)
+            log.warning("USB-Blaster resync failed: %s", e)
 
     def _room(self) -> int:
         """TDO bytes that may still be requested before we have to collect."""

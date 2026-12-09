@@ -119,6 +119,11 @@ class SimBlasterTransport:
     def purge(self) -> None:
         self.rx.clear()
 
+    def drain(self) -> int:
+        n = len(self.rx)
+        self.rx.clear()
+        return n
+
     def write(self, data: bytes) -> None:
         ch = self.chain
         for b in data:

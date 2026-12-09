@@ -140,6 +140,29 @@ class FtdiUsbTransport:
         self._ctrl(SIO_RESET, PURGE_RX)
         self._ctrl(SIO_RESET, PURGE_TX)
 
+    def drain(self, quiet_s: float = 0.03, max_s: float = 1.0) -> int:
+        """Purge, then read and drop data until none has come for quiet_s.
+        A single purge is not enough after a stall: the CPLD keeps pushing the
+        TDO it was holding for a while after the FIFOs are cleared."""
+        import usb.core
+        self.purge()
+        t0 = last = time.monotonic()
+        dropped = 0
+        while time.monotonic() - t0 < max_s:
+            try:
+                raw = bytes(self.dev.read(EP_IN, 4096, 10))
+            except usb.core.USBTimeoutError:
+                raw = b""
+            got = sum(max(0, min(PKT, len(raw) - o) - 2) for o in range(0, len(raw), PKT))
+            if got:
+                dropped += got
+                last = time.monotonic()
+            elif time.monotonic() - last >= quiet_s:
+                break
+        if dropped:
+            log.debug("USB-Blaster: drained %d stale bytes", dropped)
+        return dropped
+
     def write(self, data: bytes) -> None:
         off = 0
         while off < len(data):
@@ -162,6 +185,8 @@ class FtdiUsbTransport:
             if len(out) < n and time.monotonic() > deadline:
                 raise TimeoutError(f"USB-Blaster read: got {len(out)} of {n} bytes")
         if len(out) > n:
-            # Should not happen: we never ask the CPLD for more than we read.
-            log.warning("USB-Blaster returned %d unexpected bytes", len(out) - n)
-        return bytes(out[:n])
+            # We never ask the CPLD for more than we read, so the stream is out of
+            # step (e.g. a late reply to a transfer that failed): the data can't be
+            # trusted.  Fail, so the cable discards everything and resyncs.
+            raise IOError(f"USB-Blaster out of sync: {len(out) - n} unexpected bytes")
+        return bytes(out)

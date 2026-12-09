@@ -73,6 +73,21 @@ def test_single_unknown_irlen_deduced():
     assert [d.irlen for d in devs] == [7, 10]
 
 
+def test_resync_after_transfer_dies_mid_shift_block():
+    """A USB error can leave the CPLD inside a shift block.  The cleanup after
+    the error must resync it, or the next commands are eaten as shift data
+    (seen on hardware as "47 unexpected bytes" and a chain that won't scan)."""
+    from ajiserver.cable.usb_blaster import READ, SHIFT
+    ctrl, sim = make_ctrl("0x02b140dd")
+    ctrl.scan()
+    t = ctrl.e.cable.t
+    t.write(bytes([SHIFT | READ | 63]) + bytes(16))   # header + 16 of 63 bytes arrived
+    ctrl.e.cable._discard()                             # what a failed transfer does
+    ctrl.recover()
+    assert [d.idcode for d in ctrl.scan()] == [0x02B140DD]
+    assert not t.rx and not t.sh_left
+
+
 # --------------------------------------------------------------------------- server level
 class ServerThread:
     """Server on a random port.  One simulated cable per spec (chain ids 1, 2, ...);

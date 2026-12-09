@@ -42,8 +42,10 @@ python tools/hwtest.py [--blaster SEL]  # USB-Blaster read-path stress test (ser
 python tests/test_sim.py               # or: python -m pytest tests -q
 ```
 
-If reads time out with your adapter, lower `--read-budget` (default 192). Clones drop data
-when too many TDO bytes are in flight.
+If reads time out with your adapter, lower `--read-budget` (default 192, maximum 320).
+Clones drop data when too many TDO bytes are in flight (from ~300), so keep them at the
+default. A genuine Blaster works up to 320 and stalls from ~350. A higher budget only
+speeds up long readbacks, not programming or verifying.
 
 Each cable becomes its own chain (chain id 1, 2, ...) named `USB-n` by its position in
 `--list`. The list is ordered by physical USB location, so a cable keeps its name as long as
