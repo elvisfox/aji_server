@@ -428,6 +428,29 @@ The next session then got "47 unexpected bytes" and could not scan the chain.
     write can reach the CPLD after the first one: one resync left the cable out of step in
     2 of 3 forced stalls, two resyncs in none of 7.
 
+### Where an Examine's time goes; FTDI latency timer (2026-12-09)
+
+A flash Examine (read-out) is 65,536 whole-chain `ACCESS_DR` of 2,108 bits (256 data
+bytes each). Quartus sends nothing between them, and each waits for its reply: the
+client defers commands with read data only when the application chose manual packing
+(`get_txmessage`: `AJI_PACK_AUTO && output_n > 0` → no deferral), so this is up to
+Quartus, not the server. Measured per read-out, Mac server, PC client through a VPN
+(`ppp0`):
+
+| Part | Time |
+|---|---|
+| Network round trip (ping: median 8 ms, p90 22 ms) | ~8–10 ms |
+| USB, budget 192 / 320, latency timer 2 ms | 4.0 / 2.7 ms |
+| USB, budget 192 / 320, latency timer 1 ms | 2.0 / 1.0 ms |
+| Python (cProfile) | ~0.15 ms |
+
+Almost all USB time is waiting for read data: the FTDI chip holds back the last short
+IN packet until its latency timer expires, and full-speed USB works in 1 ms frames. At
+budget 192 a 264-byte readback needs two collections, at 320 one. `--usb-latency`
+(default 1 ms, the minimum) sets the timer. 20 s of verify-like traffic with every
+readback checked bit by bit: no errors at 1 ms (budgets 192 and 320). Over a LAN
+without the VPN, an Examine should take a few minutes instead of 12–15.
+
 ### Programmer GUI: chain-test parameters and device names (2026-12-09)
 
 `jtagconfig` and `quartus_pgm -a` worked, but the Quartus 25.1 programmer GUI's Auto

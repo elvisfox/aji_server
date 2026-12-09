@@ -23,9 +23,10 @@ from ajiserver.jtag.engine import JtagEngine, mask  # noqa: E402
 from ajiserver.jtag.tap import Tap  # noqa: E402
 
 
-def run(budget: int, bits: int, rounds: int, location: str) -> tuple[bool, float]:
-    cable = UsbBlasterCable(FtdiUsbTransport(location=location, timeout_s=1.0),
-                            read_budget=budget)
+def run(budget: int, bits: int, rounds: int, location: str,
+        latency: int) -> tuple[bool, float]:
+    cable = UsbBlasterCable(FtdiUsbTransport(location=location, latency_ms=latency,
+                                             timeout_s=1.0), read_budget=budget)
     e = JtagEngine(cable)
     e.init()
     try:
@@ -57,13 +58,14 @@ def main() -> None:
     p.add_argument("--bits", type=int, default=8192)
     p.add_argument("--rounds", type=int, default=20)
     p.add_argument("--blaster", help="serial number or USB location (default: first found)")
+    p.add_argument("--latency", type=int, default=1, help="FTDI latency timer, ms (default 1)")
     a = p.parse_args()
     found = [b for b in find_blasters() if a.blaster is None or b.matches(a.blaster)]
     if not found:
         sys.exit("no matching USB-Blaster")
     print(f"testing {found[0]}")
     for b in (int(x) for x in a.budgets.split(",")):
-        ok, kbps = run(b, a.bits, a.rounds, found[0].location)
+        ok, kbps = run(b, a.bits, a.rounds, found[0].location, a.latency)
         print(f"budget {b:4d}: {'OK  ' if ok else 'FAIL'} {kbps:8.1f} kbit/s read", flush=True)
 
 

@@ -53,7 +53,8 @@ def blaster_manager(args: argparse.Namespace, state: ServerState) -> CableManage
         return out
 
     def opener(info):
-        return _engine(FtdiUsbTransport(location=info.location), args.read_budget)
+        return _engine(FtdiUsbTransport(location=info.location, latency_ms=args.usb_latency),
+                       args.read_budget)
 
     return CableManager(state, discover, opener, prefix="USB", hw_name="USB-Blaster")
 
@@ -109,6 +110,9 @@ def main() -> None:
                    help="max TDO bytes in flight (default %(default)s, max "
                         f"{MAX_READ_BUDGET}; clones may drop data above ~300, keep them "
                         "at the default; lower it if reads time out or come back wrong)")
+    p.add_argument("--usb-latency", type=int, default=1, metavar="MS",
+                   help="FTDI latency timer in ms, 1..255 (default %(default)s; higher only "
+                        "slows readbacks, try it if an adapter misbehaves)")
     p.add_argument("--sim-chain", action="append", metavar="SPEC",
                    help="simulated TAPs, position 0 (nearest TDO) first; repeat for "
                         f"several simulated cables (default {DEFAULT_SIM_CHAIN})")
@@ -136,6 +140,8 @@ def main() -> None:
         log.info("device table: %d entries from %s", n, args.device_table)
     if not 1 <= args.read_budget <= MAX_READ_BUDGET:
         p.error(f"--read-budget must be 1..{MAX_READ_BUDGET}: above that Blasters stall")
+    if not 1 <= args.usb_latency <= 255:
+        p.error("--usb-latency must be 1..255 ms")
     if args.poll <= 0:
         p.error("--poll must be > 0 (use --no-hotplug to disable hot-plug)")
     try:

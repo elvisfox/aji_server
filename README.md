@@ -45,7 +45,9 @@ python tests/test_sim.py               # or: python -m pytest tests -q
 If reads time out with your adapter, lower `--read-budget` (default 192, maximum 320).
 Clones drop data when too many TDO bytes are in flight (from ~300), so keep them at the
 default. A genuine Blaster works up to 320 and stalls from ~350. A higher budget only
-speeds up long readbacks, not programming or verifying.
+speeds up long readbacks, not programming or verifying. `--usb-latency` sets the FTDI
+latency timer (default 1 ms, the minimum). Every readback waits for it once, so 1 ms
+roughly halves the USB time of a readback compared to 2 ms.
 
 Each cable becomes its own chain (chain id 1, 2, ...) named `USB-n` by its position in
 `--list`. The list is ordered by physical USB location, so a cable keeps its name as long as

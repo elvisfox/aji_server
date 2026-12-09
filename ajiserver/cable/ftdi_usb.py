@@ -26,6 +26,10 @@ SIO_SET_LATENCY = 0x09
 SIO_SET_BITMODE = 0x0B
 RESET_SIO, PURGE_RX, PURGE_TX = 0, 1, 2
 FTDI_INDEX = 1                      # interface A
+# FTDI latency timer: how long the chip holds back a short (< 62 byte) IN packet.
+# Every TDO collection ends with one, so it is the main USB cost of a readback:
+# 1 ms (the minimum) roughly halves a 2108-bit readback vs 2 ms (2.7 -> 1.0 ms).
+LATENCY_MS = 1
 
 
 def usb_location(dev) -> str:
@@ -75,7 +79,9 @@ def find_blasters(vid: int = VID_ALTERA, pid: int = PID_USB_BLASTER) -> list[Bla
 class FtdiUsbTransport:
     def __init__(self, vid: int = VID_ALTERA, pid: int = PID_USB_BLASTER,
                  serial: str | None = None, location: str | None = None,
-                 latency_ms: int = 2, timeout_s: float = 2.0) -> None:
+                 latency_ms: int = LATENCY_MS, timeout_s: float = 2.0) -> None:
+        if not 1 <= latency_ms <= 255:
+            raise ValueError("latency_ms must be 1..255")
         """Opens the Blaster at USB `location` (see usb_location), else the one
         with `serial`, else the first one found."""
         self.vid, self.pid, self.serial, self.location = vid, pid, serial, location
