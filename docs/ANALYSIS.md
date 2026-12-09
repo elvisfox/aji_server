@@ -376,7 +376,7 @@ parallel and share nothing but the TCP listener.
 | JIC verify on `USB-1` (no flash) | Quartus: "Can't recognize silicon ID" (expected); no server errors |
 | `tools/reconfig.py --chain 1` | Only the `USB-0` board reboots (from flash, into blinky); `USB-1` keeps running |
 | Parallel SOF + SignalTap with `jtagconfig -n` looping alongside | All OK |
-| `tools/hwtest.py --blaster` on each | Both clean at budgets 63-256. At 380 the clone timed out and the genuine one passed |
+| `tools/hwtest.py --blaster` on each, also right after a USB reset | Both clean at budgets 63-256 (after the fix below). At 380 the clone timed out and the genuine one passed |
 
 Notes:
 * Cables are identified by USB location (bus + port path), not by serial: the genuine
@@ -391,8 +391,15 @@ Notes:
   device open on the chain; the chain tag changes only if the device list did. With
   opens present the chain is left alone, since a reset would destroy their IR / overlay state.
   Covered by `test_autoscan_rescans_idle_chain`.
-* The first `hwtest.py` run on a just-attached cable once failed ("got 1 of 63 bytes"); it
-  did not recur. The server recovers from such a failure on the next command.
+* **First read after enumeration lost (bug found and fixed).** The first `hwtest.py` run on
+  the genuine Blaster failed with "got 1 of 63 bytes". A USB port reset (same as replugging)
+  reproduced it every time (8/8), on the genuine Blaster only, and only for the first
+  session; budget 63 had nothing to do with it. Raw reads showed that the first IN packet after
+  enumeration is dropped, not delayed: 5 single-byte reads gave 4 bytes, all later reads one for one
+  (likely a data-toggle mismatch after configuration). `FtdiUsbTransport.open` now reads
+  until one status packet arrives before any TDO is requested. After the fix: 16 reset-then-test runs
+  per cable clean, 5 normal runs per cable clean (clone up to budget 256, genuine up to 380),
+  and `jtagconfig -n` as the first thing touching both freshly reset cables through the server is OK.
 
 ---
 

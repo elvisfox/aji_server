@@ -106,8 +106,28 @@ class FtdiUsbTransport:
         self._ctrl(SIO_SET_LATENCY, self.latency_ms)
         self._ctrl(SIO_SET_BITMODE, 0x0000)       # bit-bang off: plain FIFO mode
         self.purge()
+        self._sync_in()
         log.info("USB-Blaster opened at %s (bus %s addr %s)", usb_location(dev), dev.bus,
                  dev.address)
+
+    def _sync_in(self) -> None:
+        """Swallow the first IN packet(s) before any TDO is requested.
+
+        Right after the cable enumerates (plug-in, power-up, USB reset), a
+        genuine (Terasic) Blaster loses the first IN packet the host reads (seen
+        on macOS; consistent with a data-toggle mismatch).  If that packet held
+        TDO, the first read came up one byte short ("got 1 of 63 bytes").  The
+        FT245 sends a status-only packet every latency period, so read until one
+        arrives: whatever gets dropped is then just status.
+        """
+        import usb.core
+        for _ in range(10):
+            try:
+                if len(self.dev.read(EP_IN, PKT, 50)) >= 2:
+                    return
+            except usb.core.USBTimeoutError:
+                pass
+        log.warning("USB-Blaster sent no status packet on open")
 
     def close(self) -> None:
         if self.dev is not None:
