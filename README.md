@@ -1,13 +1,14 @@
-# pyajiserver: Intel JTAG Server (AJI) protocol server for USB-Blaster
+# pyajiserver: Intel JTAG Server (AJI) protocol server for USB-Blaster and USB-Blaster II
 
-A Python replacement for Quartus' `jtagserver`/`jtagd` that drives USB-Blasters (v1),
-one or several at once.
+A Python replacement for Quartus' `jtagserver`/`jtagd` that drives USB-Blasters (v1) and
+USB-Blaster IIs (including those built into Intel evaluation kits), one or several at once.
 Clients built on `intel/libaji_client`, and Quartus itself, connect to it over TCP
 (port 1309 by default).
 
 **Status: early, but working on real hardware.** Tested with Quartus 22.1std and 25.1std,
 genuine and clone USB-Blasters and Cyclone V (5CEFA9) boards, with the server on Windows
-and on macOS (Quartus connecting over the network). The following work:
+and on macOS (Quartus connecting over the network), and with the on-board USB-Blaster II
+of a Cyclone 10 LP Evaluation Kit (`docs/ANALYSIS.md` 2a, 4b). The following work:
 - `jtagconfig -n`, including the SLD hub nodes;
 - SOF loading, with the programmer's progress percentage;
 - JIC programming and verification through Quartus' Serial Flash Loader;
@@ -27,8 +28,10 @@ See `docs/ANALYSIS.md` for the protocol write-up, design, hardware results and o
 
 ```
 git clone --recursive <this repo>      # or: git submodule update --init  (references only)
-pip install pyusb                      # + bind the USB-Blaster to WinUSB with Zadig on Windows
-python -m ajiserver -v                 # all USB-Blasters on 127.0.0.1:1309 (replaces Quartus' server)
+pip install pyusb                      # + bind a USB-Blaster (v1) to WinUSB with Zadig on Windows;
+                                       #   a USB-Blaster II already uses WinUSB: no Zadig needed
+python -m ajiserver -v                 # all USB-Blasters (v1 and II) on 127.0.0.1:1309
+                                       #   (replaces Quartus' server)
 python -m ajiserver --list             # attached Blasters: USB-n name, USB location, serial
 python -m ajiserver --blaster 1-1.4.2  # serve only some (serial or USB location; repeatable)
 python -m ajiserver --no-hotplug       # only the cables attached at startup
@@ -39,6 +42,7 @@ python -m ajiserver --cable sim --sim-chain 0x02d020dd --sim-chain 0x02b140dd   
 python tools/aji_client.py 127.0.0.1:13090          # jtagconfig-like probe
 python tools/reconfig.py 127.0.0.1:13090            # PULSE_NCONFIG: reboot the FPGA from flash
 python tools/hwtest.py [--blaster SEL]  # USB-Blaster read-path stress test (server stopped)
+python tools/hwtest.py --blaster <II> --budgets 512,1024,1400 --bits 65536
 python tests/test_sim.py               # or: python -m pytest tests -q
 ```
 
@@ -48,6 +52,15 @@ default. A genuine Blaster works up to 320 and stalls from ~350. A higher budget
 speeds up long readbacks, not programming or verifying. `--usb-latency` sets the FTDI
 latency timer (default 1 ms, the minimum). Every readback waits for it once, so 1 ms
 roughly halves the USB time of a readback compared to 2 ms.
+
+A USB-Blaster II has its own budget: default 1024, maximum 1400 (it stalls at ~1.5 KiB),
+and reads at 14-17 Mbit/s. A larger `--read-budget` applies to Blaster IIs only;
+USB-Blasters are capped at 320. Only one program can open a Blaster II: Intel's JTAG
+server doesn't hold it while idle, but don't use the cable through both servers at once.
+Its name is the USB product string, e.g. `Cyclone 10 LP Evaluation Kit`, as with
+Intel's server. A Blaster II that has no firmware yet gets Quartus' `blaster_6810.hex`
+(`--firmware`, or found under `$QUARTUS_ROOTDIR`) and is opened once it re-enumerates
+(untested: the kit used so far boots its firmware from EEPROM).
 
 `--speculate` (off by default) runs a read early when it can predict it, e.g. the
 65,536 reads of a flash Examine, and answers from the result if the client then
@@ -100,7 +113,7 @@ Don't commit or redistribute the file (`device_table.tsv` is in `.gitignore`).
 - `server.py`: sessions, locks and command handlers.
 - `chain.py`: turns per-TAP operations into whole-chain scans.
 - `jtag/`: TAP state machine and engine.
-- `cable/`: USB-Blaster encoder, FT245 USB transport and simulator.
+- `cable/`: USB-Blaster encoder (v1 and II), FT245 and FX2 USB transports, and simulator.
 - `hotplug.py`: adds and removes cables while the server runs.
 - `tools/`: test client, hardware utilities, `dump_devices.py`.
 - `examples/device_table.tsv`: example `--device-table` file.
@@ -116,8 +129,10 @@ under `ref/`, for reference only. They are not built or imported.
 - **[OpenOCD](https://github.com/openocd-org/openocd)** (GPL-2.0-or-later): its USB-Blaster
   driver (`src/jtag/drivers/usb_blaster/`) documents the adapter's byte protocol, and its
   `tcl/` configs list the Intel/Altera IDCODEs and IR lengths.
-  `ajiserver/cable/usb_blaster.py` contains no OpenOCD code. It was written from the
-  adapter's byte protocol and verified on hardware.
+  Its USB-Blaster II access layer was read for that adapter's requirements (endpoints,
+  the 0x5F "send TDO" command, the revision request).
+  `ajiserver/cable/usb_blaster.py` and `blaster2_usb.py` contain no OpenOCD code. They were
+  written from the adapters' behaviour and verified on hardware.
 
 Commands that Quartus 22.1 sends beyond libaji_client (`0xC6`/`0xC8`) were worked out
 from traffic captured with this server.

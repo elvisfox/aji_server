@@ -116,8 +116,12 @@ class Link:
             self._send(mux, data[off:off + MAX_PACKET])
 
     def socket_backlog(self) -> int:
-        """Bytes received by the kernel but not yet read by us (debugging)."""
-        import fcntl, struct, termios
+        """Bytes received by the kernel but not yet read by us (debugging; -1 where
+        it cannot be read, e.g. on Windows, which has no fcntl/termios)."""
+        try:
+            import fcntl, struct, termios
+        except ImportError:
+            return -1
         sock = self.w.get_extra_info("socket")
         try:
             return struct.unpack("i", fcntl.ioctl(sock.fileno(), termios.FIONREAD, b"\0\0\0\0"))[0]

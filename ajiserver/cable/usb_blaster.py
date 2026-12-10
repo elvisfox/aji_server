@@ -1,4 +1,4 @@
-"""USB-Blaster (v1) cable: turns JTAG operations into the adapter's byte stream.
+"""USB-Blaster cable (v1 and II): turns JTAG operations into the adapter's byte stream.
 
 Adapter model
 -------------
@@ -16,6 +16,14 @@ any TDO it samples back up through the FIFO.  Each byte is one of:
 
 Since TMS cannot change inside a shift block, the final bit of a scan (the one
 that leaves Shift-xR with TMS=1) always goes out as pin bytes.
+
+USB-Blaster II
+--------------
+The USB-Blaster II takes the same byte stream, but holds TDO until it receives the
+command byte 0x5F (``COPY_TDO``; as a pin byte it would mean "outputs off, READ",
+which a v1 never needs).  With ``copy_tdo=True`` the cable sends it whenever it
+collects TDO, and also during resync so no stale TDO is left in the adapter.  It
+stalls with ~1.5 KiB of TDO unread (MAX_READ_BUDGET_BLASTER2 keeps clear of that).
 
 Read flow control
 -----------------
@@ -49,10 +57,13 @@ TDI = 0x10
 OE = 0x20
 READ = 0x40
 SHIFT = 0x80
+COPY_TDO = 0x5F             # USB-Blaster II only: send the TDO collected so far
 
 SHIFT_MAX = 63              # bytes per shift block (6-bit count)
 READ_BUDGET = 192           # TDO bytes allowed in flight; see module docstring
 MAX_READ_BUDGET = 320       # genuine Blasters stall from ~350; clones may drop bytes above ~300
+READ_BUDGET_BLASTER2 = 1024     # USB-Blaster II: hwtest clean up to 1400
+MAX_READ_BUDGET_BLASTER2 = 1400  # stalls (USB write timeout) at 1536
 WRITE_CHUNK = 4096          # flush queued writes at this size when nothing is pending
 IDLE = OE | NCE | NCS       # outputs enabled, AS-interface selects inactive, TCK low
 
@@ -103,11 +114,13 @@ class _Reads:
 
 
 class UsbBlasterCable:
-    def __init__(self, transport: Transport, read_budget: int = READ_BUDGET) -> None:
+    def __init__(self, transport: Transport, read_budget: int = READ_BUDGET,
+                 copy_tdo: bool = False) -> None:
         if read_budget < 1:
             raise ValueError("read_budget must be >= 1")
         self.t = transport
         self.read_budget = read_budget
+        self.copy_tdo = copy_tdo
         self.out = bytearray()
         self.reads = _Reads()
         self.pins = IDLE           # last pin state sent (TCK always low between ops)
@@ -122,9 +135,11 @@ class UsbBlasterCable:
         shift block (from a previous user, or a transfer that failed half way)
         and expect up to 63 more data bytes.  Feeding it 64 idle pin bytes
         completes any such block, after which they are plain "TCK low" bytes.
-        Whatever TDO that produced is then discarded."""
+        Whatever TDO that produced is then discarded.  A USB-Blaster II also gets
+        COPY_TDO so that TDO it still holds (it survives a reopen) is sent and
+        drained; its purge() reads IN first, which also unblocks a stalled cable."""
         self.t.purge()
-        self.t.write(bytes([IDLE]) * 64)
+        self.t.write(bytes([IDLE]) * 64 + (bytes([COPY_TDO]) if self.copy_tdo else b""))
         time.sleep(0.01)
         self.t.drain()
         self.pins = IDLE
@@ -150,8 +165,10 @@ class UsbBlasterCable:
     def _sync(self) -> None:
         """Send everything queued and collect all TDO that is in flight."""
         try:
-            self._send()
             missing = self.reads.in_flight - len(self.reads.data)
+            if missing and self.copy_tdo:
+                self.out.append(COPY_TDO)
+            self._send()
             if missing:
                 self.reads.data += self.t.read(missing)
         except Exception:

@@ -1,5 +1,6 @@
 # local test design (not part of the project)
 blinky_5cefa9/
+blinky_c10lp/
 
 __pycache__/
 *.py[cod]

@@ -1,4 +1,6 @@
-"""python -m ajiserver [--cable usb-blaster|sim] [--blaster SEL ...] [--no-hotplug] ..."""
+"""python -m ajiserver [--cable usb-blaster|sim] [--blaster SEL ...] [--no-hotplug] ...
+
+--cable usb-blaster (the default) serves every USB-Blaster and USB-Blaster II found."""
 from __future__ import annotations
 
 import argparse
@@ -6,7 +8,8 @@ import asyncio
 import logging
 import sys
 
-from .cable.usb_blaster import MAX_READ_BUDGET, READ_BUDGET, UsbBlasterCable
+from .cable.usb_blaster import (MAX_READ_BUDGET, MAX_READ_BUDGET_BLASTER2, READ_BUDGET,
+                                READ_BUDGET_BLASTER2, UsbBlasterCable)
 from .chain import ChainController
 from .jtag.engine import JtagEngine
 from .protocol import DEFAULT_PORT
@@ -18,8 +21,8 @@ log = logging.getLogger("ajiserver")
 DEFAULT_SIM_CHAIN = "0x02d020dd,0x4ba00477:4"
 
 
-def _engine(transport, budget: int) -> JtagEngine:
-    engine = JtagEngine(UsbBlasterCable(transport, read_budget=budget))
+def _engine(transport, budget: int, copy_tdo: bool = False) -> JtagEngine:
+    engine = JtagEngine(UsbBlasterCable(transport, read_budget=budget, copy_tdo=copy_tdo))
     engine.init()
     return engine
 
@@ -27,19 +30,36 @@ def _engine(transport, budget: int) -> JtagEngine:
 def build_sim_chains(args: argparse.Namespace) -> list[HwChain]:
     from .cable.sim import SimBlasterTransport, make_sim_chain
     return [HwChain(i, ChainController(_engine(SimBlasterTransport(make_sim_chain(spec)),
-                                               args.read_budget)),
+                                               args.read_budget or READ_BUDGET)),
                     hw_name="USB-Blaster", port=f"SIM-{i - 1}")
             for i, spec in enumerate(args.sim_chain or [DEFAULT_SIM_CHAIN], 1)]
 
 
+def find_cables() -> list:
+    """USB-Blasters, then USB-Blaster IIs, each in a stable order."""
+    from .cable.blaster2_usb import find_blaster2
+    from .cable.ftdi_usb import find_blasters
+    return find_blasters() + find_blaster2()
+
+
+def budget_for(args: argparse.Namespace, blaster2: bool) -> int:
+    if args.read_budget is None:
+        return READ_BUDGET_BLASTER2 if blaster2 else READ_BUDGET
+    if not blaster2 and args.read_budget > MAX_READ_BUDGET:
+        return MAX_READ_BUDGET              # a larger --read-budget is for Blaster IIs only
+    return args.read_budget
+
+
 def blaster_manager(args: argparse.Namespace, state: ServerState) -> CableManager:
-    """USB-Blasters: all attached, or those matching --blaster (serial or location)."""
-    from .cable.ftdi_usb import FtdiUsbTransport, find_blasters
+    """USB-Blasters (v1 and II): all attached, or those matching --blaster (serial or
+    location)."""
+    from .cable.blaster2_usb import Blaster2UsbTransport
+    from .cable.ftdi_usb import FtdiUsbTransport
     sels = args.blaster or []
     warned: set[str] = set()
 
     def discover():
-        found = find_blasters()
+        found = find_cables()
         if not sels:
             return found
         out = []
@@ -53,8 +73,11 @@ def blaster_manager(args: argparse.Namespace, state: ServerState) -> CableManage
         return out
 
     def opener(info):
+        if getattr(info, "kind", "") == "usb-blaster2":
+            return _engine(Blaster2UsbTransport(location=info.location, firmware=args.firmware),
+                           budget_for(args, True), copy_tdo=True)
         return _engine(FtdiUsbTransport(location=info.location, latency_ms=args.usb_latency),
-                       args.read_budget)
+                       budget_for(args, False))
 
     return CableManager(state, discover, opener, prefix="USB", hw_name="USB-Blaster")
 
@@ -70,6 +93,9 @@ async def amain(args: argparse.Namespace) -> None:
         else:
             mgr = blaster_manager(args, state)
             await mgr.sync()                    # cables present at startup, USB-0.. in order
+            if any(not getattr(i, "ready", True) for i in await asyncio.to_thread(find_cables)):
+                await asyncio.sleep(3)              # a Blaster II got its firmware: let it
+                await mgr.sync()                    # re-enumerate, then open it
             if not state.chains:
                 if args.no_hotplug:
                     sys.exit("no USB-Blaster could be opened")
@@ -89,16 +115,21 @@ async def amain(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(prog="ajiserver", description="AJI/JTAG Server for USB-Blaster")
+    p = argparse.ArgumentParser(prog="ajiserver",
+                                description="AJI/JTAG Server for USB-Blaster and USB-Blaster II")
     p.add_argument("--host", default="127.0.0.1",
                    help="bind address (use 0.0.0.0 for remote clients; needs --password)")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--password", help="password for remote (non-loopback) clients")
     p.add_argument("--cable", choices=["usb-blaster", "sim"], default="usb-blaster")
     p.add_argument("--blaster", "--serial", action="append", metavar="SEL",
-                   help="serve only this USB-Blaster: serial number or USB location "
+                   help="serve only this USB-Blaster (v1 or II): serial number or USB location "
                         "(e.g. 1-1.4.2, see --list); repeat for several. Default: all")
     p.add_argument("--list", action="store_true", help="list attached USB-Blasters and exit")
+    p.add_argument("--firmware", metavar="HEX",
+                   help="USB-Blaster II firmware (blaster_6810.hex in Quartus' bin64), needed "
+                        "only for a cable that has none loaded yet; default: looked up under "
+                        "$QUARTUS_ROOTDIR")
     p.add_argument("--no-hotplug", action="store_true",
                    help="use only the cables attached at startup (default: cables plugged "
                         "in later are added, unplugged ones removed)")
@@ -108,10 +139,12 @@ def main() -> None:
                    help="device names / IR lengths by IDCODE (see tools/dump_devices.py "
                         "and examples/device_table.tsv); the vendor's programmer GUI "
                         "needs its own names to recognise a device")
-    p.add_argument("--read-budget", type=int, default=READ_BUDGET,
-                   help="max TDO bytes in flight (default %(default)s, max "
-                        f"{MAX_READ_BUDGET}; clones may drop data above ~300, keep them "
-                        "at the default; lower it if reads time out or come back wrong)")
+    p.add_argument("--read-budget", type=int, default=None,
+                   help=f"max TDO bytes in flight. USB-Blaster: default {READ_BUDGET}, max "
+                        f"{MAX_READ_BUDGET} (clones may drop data above ~300, keep them at "
+                        f"the default). USB-Blaster II: default {READ_BUDGET_BLASTER2}, max "
+                        f"{MAX_READ_BUDGET_BLASTER2}. Lower it if reads time out or come back "
+                        "wrong")
     p.add_argument("--usb-latency", type=int, default=1, metavar="MS",
                    help="FTDI latency timer in ms, 1..255 (default %(default)s; higher only "
                         "slows readbacks, try it if an adapter misbehaves)")
@@ -131,10 +164,10 @@ def main() -> None:
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 
     if args.list:
-        from .cable.ftdi_usb import find_blasters
-        for n, b in enumerate(find_blasters()):
-            print(f"USB-{n}  {b.location:12s} serial {b.serial or '?':10s} "
-                  f"bcdDevice {b.bcd_device:04x}  {b.product}")
+        for n, b in enumerate(find_cables()):
+            print(f"USB-{n}  {b.location:12s} serial {b.serial or '?':16s} "
+                  f"bcdDevice {b.bcd_device:04x}  {b.product}"
+                  f"{'' if getattr(b, 'ready', True) else '  (no firmware yet)'}")
         return
 
     if args.device_table:
@@ -144,8 +177,9 @@ def main() -> None:
         except (OSError, ValueError) as e:
             p.error(f"--device-table: {e}")
         log.info("device table: %d entries from %s", n, args.device_table)
-    if not 1 <= args.read_budget <= MAX_READ_BUDGET:
-        p.error(f"--read-budget must be 1..{MAX_READ_BUDGET}: above that Blasters stall")
+    if args.read_budget is not None and not 1 <= args.read_budget <= MAX_READ_BUDGET_BLASTER2:
+        p.error(f"--read-budget must be 1..{MAX_READ_BUDGET_BLASTER2}: above that Blasters "
+                f"stall (USB-Blasters use at most {MAX_READ_BUDGET})")
     if not 1 <= args.usb_latency <= 255:
         p.error("--usb-latency must be 1..255 ms")
     if args.poll <= 0:

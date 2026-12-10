@@ -97,14 +97,15 @@ class CableManager:
                 log.debug("still cannot open %s: %s", info, e)
             return
         cid, n = self._alloc(loc)
-        chain = HwChain(cid, ChainController(engine), hw_name=self.hw_name,
+        hw_name = getattr(info, "hw_name", None) or self.hw_name    # per cable if it has one
+        chain = HwChain(cid, ChainController(engine), hw_name=hw_name,
                         port=f"{self.prefix}-{n}")
         chain.on_error = self.kick
         self.state.add_chain(chain)
         self.ids[loc], self.names[loc] = cid, n
         self.live[loc] = (chain, info.address)
         self.failed.discard(loc)
-        log.info("cable added: chain %d %s [%s] = %s", cid, self.hw_name, chain.port, info)
+        log.info("cable added: chain %d %s [%s] = %s", cid, hw_name, chain.port, info)
 
     async def _remove(self, loc: str, why: str) -> None:
         chain, _ = self.live.pop(loc)

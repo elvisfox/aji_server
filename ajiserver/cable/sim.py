@@ -103,10 +103,19 @@ class SimChain:
 
 
 class SimBlasterTransport:
-    """Decodes USB-Blaster bytes and drives a SimChain."""
+    """Decodes USB-Blaster bytes and drives a SimChain.
 
-    def __init__(self, chain: SimChain) -> None:
+    With ``blaster2=True`` it behaves like a USB-Blaster II: TDO is held until the
+    0x5F command byte (or until a whole 512-byte packet is ready), and a read that
+    asks for more than was released fails.
+    """
+
+    PKT2 = 512
+
+    def __init__(self, chain: SimChain, blaster2: bool = False) -> None:
         self.chain = chain
+        self.blaster2 = blaster2
+        self.held = bytearray()             # Blaster II: TDO not yet released
         self.rx = bytearray()
         self.tck = 0
         self.tms = 0
@@ -118,6 +127,17 @@ class SimBlasterTransport:
 
     def purge(self) -> None:
         self.rx.clear()
+        if not self.blaster2:
+            self.held.clear()
+
+    def _tdo(self, v: int) -> None:
+        if not self.blaster2:
+            self.rx.append(v)
+            return
+        self.held.append(v)
+        if len(self.held) >= self.PKT2:
+            self.rx += self.held[:self.PKT2]
+            del self.held[:self.PKT2]
 
     def drain(self) -> int:
         n = len(self.rx)
@@ -133,8 +153,12 @@ class SimBlasterTransport:
                     v |= ch.tdo << i
                     ch.clock(self.tms, (b >> i) & 1)
                 if self.sh_read:
-                    self.rx.append(v)
+                    self._tdo(v)
                 self.sh_left -= 1
+                continue
+            if self.blaster2 and b == 0x5F:
+                self.rx += self.held
+                self.held.clear()
                 continue
             if b & 0x80:
                 self.sh_left = b & 0x3F
@@ -142,7 +166,7 @@ class SimBlasterTransport:
                 continue
             tck, tms, tdi = b & 1, (b >> 1) & 1, (b >> 4) & 1
             if b & 0x40:
-                self.rx.append(ch.tdo)              # sample before the edge
+                self._tdo(ch.tdo)                   # sample before the edge
             if tck and not self.tck:
                 ch.clock(tms, tdi)
             self.tck, self.tms = tck, tms

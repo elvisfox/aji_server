@@ -27,9 +27,10 @@ SPEC = f"{FPGA:#x},{HPS:#x}:4"       # position 0 = FPGA (nearest TDO)
 USER1 = 0x00E
 
 
-def make_ctrl(spec: str = SPEC, budget: int = 256):
+def make_ctrl(spec: str = SPEC, budget: int = 256, blaster2: bool = False):
     sim = make_sim_chain(spec)
-    engine = JtagEngine(UsbBlasterCable(SimBlasterTransport(sim), read_budget=budget))
+    engine = JtagEngine(UsbBlasterCable(SimBlasterTransport(sim, blaster2=blaster2),
+                                        read_budget=budget, copy_tdo=blaster2))
     engine.init()
     return ChainController(engine), sim
 
@@ -65,6 +66,34 @@ def test_long_user_register_roundtrip():
     ctrl.access_dr(0, USER1, 2000, v1, True, end=8)
     assert ctrl.access_dr(0, USER1, 2000, v2, True, end=8) == v1
     assert ctrl.access_dr(0, USER1, 2000, 0, True, end=8) == v2
+
+
+def test_blaster2_copy_tdo():
+    """USB-Blaster II holds TDO until 0x5F; budgets below and above one 512-byte packet."""
+    for budget in (64, 1024):
+        ctrl, sim = make_ctrl(budget=budget, blaster2=True)
+        sim.devices[0].regs[USER1] = [5000, 0]
+        devs = ctrl.scan()
+        assert [(d.idcode, d.irlen) for d in devs] == [(FPGA, 10), (HPS, 4)]
+        ctrl.access_ir(0, USER1)
+        v1, v2 = random.getrandbits(5000), random.getrandbits(5000)
+        ctrl.access_dr(0, USER1, 5000, v1, True, end=8)
+        assert ctrl.access_dr(0, USER1, 5000, v2, True, end=8) == v1
+        assert ctrl.access_dr(0, USER1, 5000, 0, True, end=8) == v2
+        assert ctrl.access_ir(1, 0b1110) == 0b01
+        assert ctrl.access_dr(1, 0b1110, 32, 0, True, end=8) == HPS
+
+
+def test_blaster2_sim_needs_copy_tdo():
+    """The simulated Blaster II really withholds TDO from a v1-style cable."""
+    sim = make_sim_chain(SPEC)
+    engine = JtagEngine(UsbBlasterCable(SimBlasterTransport(sim, blaster2=True)))
+    engine.init()
+    try:
+        engine.shift_dr(0, 64, True)
+    except TimeoutError:
+        return
+    raise AssertionError("read succeeded without 0x5F")
 
 
 def test_single_unknown_irlen_deduced():

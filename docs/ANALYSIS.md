@@ -1,4 +1,4 @@
-# AJI server for USB-Blaster: protocol analysis and glue design
+# AJI server for USB-Blaster (v1 and II): protocol analysis and glue design
 
 Sources analysed (cloned under `ref/`):
 
@@ -14,7 +14,7 @@ Sources analysed (cloned under `ref/`):
  ajiserver.server    sessions, locks, opens, command handlers   ◄── glue
  ajiserver.chain     per-TAP ops → whole-chain scans (BYPASS padding, IR restore)
  ajiserver.jtag      TAP state machine + engine (cable-agnostic)
- ajiserver.cable     USB-Blaster byte encoder → FT245 over pyusb
+ ajiserver.cable     USB-Blaster byte encoder → FT245 (v1) or FX2 (II) over pyusb
                      (or simulated Blaster + virtual JTAG chain for tests)
 ```
 
@@ -144,6 +144,57 @@ described above. It is not a translation of OpenOCD's driver, and it differs in 
 * Resync on open: 64 idle bytes, which complete any half-finished shift block, then a purge.
 * TDO reads are pipelined with a hard cap of `read_budget` bytes in flight (default 192), and
   are tracked as segments rather than one entry per byte.
+
+---
+
+## 2a. USB-Blaster II (observed on hardware)
+
+Measured on the on-board USB-Blaster II of a Cyclone 10 LP Evaluation Kit (firmware 1.42).
+OpenOCD's `ublast2` access layer was read for the requirements (endpoints, the 0x5F
+command, the revision request). Everything below was then checked with our own probes.
+`ajiserver/cable/blaster2_usb.py` and the `copy_tdo` mode of `usb_blaster.py` were
+written from these observations.
+
+* **Enumeration:** 09FB:6010, composite, firmware already running (bcdDevice 1.42; the
+  product string is the kit name, and Intel's server shows the cable under that name).
+  Interface 0 is JTAG (bulk OUT 0x04, bulk IN 0x88, 512-byte packets). Interface 1
+  (0x02/0x86) is the System Console channel, which is not used. Intel's Windows driver
+  is plain **WinUSB**, so libusb opens the cable without Zadig whenever Intel's
+  `jtagserver` is not using it. That server does not keep it open while idle.
+* **Firmware:** this kit's FX2 boots its firmware from EEPROM. A cable that comes up
+  without firmware has no JTAG endpoints. Opening it then loads Quartus'
+  `blaster_6810.hex` (`--firmware`, or found under `$QUARTUS_ROOTDIR`) with the FX2's
+  RAM-download request 0xA0, holding the CPU in reset through CPUCS (0xE600), and fails
+  with `FirmwareLoaded`. The cable is expected to re-enumerate (as 09FB:6810) at the same
+  USB location, where hot-plug finds and opens it (at startup the server waits 3 s and
+  looks again). **Untested**: the kit's running firmware ignores 0xA0 (no re-enumeration,
+  cable unaffected), so this path needs a standalone cable.
+* **Discovery:** Blaster IIs are found with the USB-Blasters, by the same hot-plug manager,
+  numbered after them (`USB-n`), and selected the same way (`--blaster` serial or
+  location). Each one's hardware name is its USB product string.
+* **Byte protocol:** identical to the v1 (pin bytes, shift blocks ≤ 63, READ bit). Bit-bang
+  reads return TDO in bit 0. The other bits are not zero.
+* **IN data:** no FTDI status bytes.
+* **TDO is held until the host sends 0x5F.** Each full 512-byte packet goes up on its own.
+  0x5F sends the rest as a short packet, or a zero-length packet if nothing is left.
+  Held TDO **survives closing and reopening the device**: a first probe that never sent
+  0x5F had its 8 bytes delivered to the next program. Resync on open and after errors is
+  therefore: drain IN → 64 idle bytes + 0x5F → drain IN.
+* **Flow control:** with about 1.5 KiB of TDO unread, the adapter stops taking OUT data
+  and the host's write times out. To recover, the host must *read* first, then resync.
+  `tools/hwtest.py --cable usb-blaster2`, 10 × 64 kbit BYPASS loopback:
+
+  | read budget | result | read throughput |
+  |---|---|---|
+  | 64 | OK | 4.4 Mbit/s |
+  | 512 / 1024 | OK | 13.9–14.4 Mbit/s |
+  | 1400 | OK | 16.9–17.3 Mbit/s |
+  | 1536, 2048, 4096 | write stalls, then recovers | – |
+
+  The default budget is 1024, the maximum 1400 (`MAX_READ_BUDGET_BLASTER2`).
+* **pyusb pitfall:** a bulk read that times out throws away what it had received.
+  `Blaster2UsbTransport.read` never asks for more than is still expected (rounded up to
+  whole packets) and gives each request the whole remaining timeout.
 
 ---
 
@@ -570,6 +621,37 @@ emulated in software there.
 
 ---
 
+## 4b. Hardware results: USB-Blaster II (Quartus 25.1std, Cyclone 10 LP Evaluation Kit, 10CL025, 2026-12-11)
+
+Server on Windows, `--port 13090 --password test123 -v`. Intel's JTAG Server service was
+left running; it reports the cable as busy while ours holds it. Test design: the blinky
+with ISSP and SignalTap, retargeted to the 10CL025 (local only, not in the repository).
+
+| Operation | Result | Time |
+|---|---|---|
+| `jtagconfig -n` (incl. SLD hub nodes) | OK: `Source/Probe #0`, `Signal Tap #0` | <1 s |
+| SOF load | OK | <1 s (+ ~20 s Quartus start-up) |
+| System Console `issp`: read probes, write source | OK, blink rate followed the write | |
+| SignalTap `run` + `export_data_log` | OK | |
+| EPCQ64 examine (`ei`, 8 MiB) | OK, payload identical to an examine through Intel's server | ~20 s |
+| JIC `pvi` (SFL: erase, program, CRC verify) | OK | ~17 s |
+| `reconfig.py`, then `jtagconfig -n` right away | design from flash, hub nodes listed | |
+| Restore of the original flash image (`pvi`), then examine again | OK, payload identical | ~30 s |
+
+Findings:
+* **Reconfiguration and the SLD hub:** after `PULSE_NCONFIG` the new design's hub answers
+  only after a Test-Logic-Reset. The autoscan rescan of idle chains (see "Hot-plug" and
+  `h_read_chain`) covers this: `jtagconfig -n` right after `reconfig.py` lists the
+  new design's nodes. No extra rescan is needed in `reconfig.py`.
+* **Names:** for IDCODE 0x020F30DD (and the other Cyclone III / IV E / 10 LP part ids)
+  Quartus takes the first name in the list, for example as the flash-loader device in an
+  examined JIC. The names now list the 10CL part first, as Intel's server does.
+* **`-v` on Windows:** the PROGRESS debug line read the socket backlog through `fcntl`,
+  which Windows lacks. Every configuration then failed with `INTERNAL_ERROR` ("CONF_DONE
+  pin failed to go high"). `Link.socket_backlog` now returns -1 there.
+
+---
+
 ## 5. Risks and open items (in priority order)
 
 1. **Newer Quartus clients:** libaji_client is v13 (Quartus 17.0). The server advertises 13
@@ -594,7 +676,8 @@ emulated in software there.
 7. Multiple cables and hot-plug work (see 4a). Not implemented: `ADD/REMOVE_HARDWARE`
    (clients adding cables by hand) and `WATCH_DATA`.
    A board swapped or power-cycled behind a cable is picked up by the next autoscan.
-8. **`JtagClock`:** `GET_PARAMETER` returns a fixed 6 MHz, and `SET_PARAMETER` stores the
+8. **`JtagClock`:** (a USB-Blaster II runs at its default TCK; how to change it is not
+   known yet.) `GET_PARAMETER` returns a fixed 6 MHz, and `SET_PARAMETER` stores the
    value without applying it. Intel's jtagserver 25.1 answers `GET_PARAMETER JtagClock` on a
    USB-Blaster with an error (and `jtagconfig --debug` then prints no clock line). The GUI and
    the tools work either way. Consider matching Intel (error), or implementing a real clock
