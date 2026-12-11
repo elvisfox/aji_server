@@ -212,6 +212,102 @@ class SimBlasterTransport:
         return out
 
 
+class SimMpsseTransport:
+    """Decodes the FTDI MPSSE commands MpsseCable produces and drives a SimChain.
+
+    Knows only the commands the cable uses (see mpsse.py); anything else fails, like
+    a command arriving before reset_mpsse().  Data is clocked out on the falling
+    edge and TDO sampled before the rising edge.  Records the clock divisor
+    (``div``) and the low GPIO byte (``pins``, ``dir``)."""
+
+    LEN = {0x19: None, 0x39: None, 0x1B: 2, 0x3B: 2, 0x4B: 2, 0x6B: 2, 0x80: 2, 0x86: 2,
+           0x85: 0, 0x87: 0, 0x8A: 0, 0x8D: 0, 0x97: 0, 0xAA: 0}
+
+    def __init__(self, chain: SimChain) -> None:
+        self.chain = chain
+        self.mpsse = False
+        self.buf = bytearray()
+        self.rx = bytearray()
+        self.div = None
+        self.pins = self.dir = 0
+        self.tms = 0
+
+    def open(self) -> None: ...
+    def close(self) -> None:
+        self.mpsse = False
+
+    def reset_mpsse(self) -> None:
+        self.mpsse = True
+        self.buf.clear()
+
+    def purge(self) -> None:
+        self.rx.clear()
+
+    def _clock(self, tms: int, tdi: int) -> int:
+        tdo = self.chain.tdo
+        self.chain.clock(tms, tdi)
+        return tdo
+
+    def write(self, data: bytes) -> None:
+        if not self.mpsse:
+            raise AssertionError("sim: MPSSE command before reset_mpsse()")
+        self.buf += data
+        while self.buf:
+            op = self.buf[0]
+            if op not in self.LEN:
+                raise AssertionError(f"sim: unknown MPSSE command 0x{op:02x}")
+            n = self.LEN[op]
+            if n is None:                               # 0x19 / 0x39 len16 data
+                if len(self.buf) < 3:
+                    return
+                size = (self.buf[1] | self.buf[2] << 8) + 1
+                if len(self.buf) < 3 + size:
+                    return
+                for b in self.buf[3:3 + size]:
+                    v = 0
+                    for i in range(8):
+                        v |= self._clock(self.tms, (b >> i) & 1) << i
+                    if op == 0x39:
+                        self.rx.append(v)
+                del self.buf[:3 + size]
+                continue
+            if len(self.buf) < 1 + n:
+                return
+            a = self.buf[1:1 + n]
+            del self.buf[:1 + n]
+            if op in (0x1B, 0x3B):                      # bits on TDI
+                k, v = a[0] + 1, 0
+                if k > 8:
+                    raise AssertionError("sim: bit shift longer than 8")
+                for i in range(k):
+                    v = (v >> 1) | (self._clock(self.tms, (a[1] >> i) & 1) << 7)
+                if op == 0x3B:
+                    self.rx.append(v)
+            elif op in (0x4B, 0x6B):                    # TMS bits, TDI = bit 7
+                k, v = a[0] + 1, 0
+                if k > 7:
+                    raise AssertionError("sim: TMS shift longer than 7")
+                for i in range(k):
+                    self.tms = (a[1] >> i) & 1
+                    v = (v >> 1) | (self._clock(self.tms, a[1] >> 7) << 7)
+                if op == 0x6B:
+                    self.rx.append(v)
+            elif op == 0x80:
+                self.pins, self.dir = a[0], a[1]
+                self.tms = (a[0] >> 3) & 1
+            elif op == 0x86:
+                self.div = a[0] | a[1] << 8
+            elif op == 0xAA:
+                self.rx += bytes([0xFA, 0xAA])
+
+    def read(self, n: int) -> bytes:
+        if len(self.rx) < n:
+            raise TimeoutError(f"sim: wanted {n} bytes, have {len(self.rx)}")
+        out = bytes(self.rx[:n])
+        del self.rx[:n]
+        return out
+
+
 def make_sim_chain(spec: str) -> SimChain:
     """spec: comma separated IDCODEs with optional ':irlen', in AJI position order
     (first entry = position 0 = nearest TDO), e.g. '0x4ba00477:4,0x02d020dd'.

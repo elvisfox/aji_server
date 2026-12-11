@@ -1,14 +1,18 @@
-# pyajiserver: Intel JTAG Server (AJI) protocol server for USB-Blaster and USB-Blaster II
+# pyajiserver: Intel JTAG Server (AJI) protocol server for USB-Blaster, USB-Blaster II and Arrow USB Blaster
 
-A Python replacement for Quartus' `jtagserver`/`jtagd` that drives USB-Blasters (v1) and
-USB-Blaster IIs (including those built into Intel evaluation kits), one or several at once.
+A Python replacement for Quartus' `jtagserver`/`jtagd` that drives USB-Blasters (v1),
+USB-Blaster IIs (including those built into Intel evaluation kits) and Arrow USB Blasters
+(on Arrow's CYC1000 / MAX1000 boards), one or several at once. Arrow USB Blasters (FTDI
+FT2232H) work through either of two backends: FTDI's own D2XX driver (Windows, no Zadig)
+or libusb, like the other cables (see "Arrow USB Blaster" below).
 Clients built on `intel/libaji_client`, and Quartus itself, connect to it over TCP
 (port 1309 by default).
 
 **Status: early, but working on real hardware.** Tested with Quartus 22.1std and 25.1std,
 genuine and clone USB-Blasters and Cyclone V (5CEFA9) boards, with the server on Windows
 and on macOS (Quartus connecting over the network), and with the on-board USB-Blaster II
-of a Cyclone 10 LP Evaluation Kit (`docs/ANALYSIS.md` 2a, 4b). The following work:
+of a Cyclone 10 LP Evaluation Kit (`docs/ANALYSIS.md` 2a, 4b), and with the Arrow USB
+Blaster of a CYC1000 through both backends (2c, 4c). The following work:
 - `jtagconfig -n`, including the SLD hub nodes;
 - SOF loading, with the programmer's progress percentage;
 - JIC programming and verification through Quartus' Serial Flash Loader;
@@ -30,7 +34,9 @@ See `docs/ANALYSIS.md` for the protocol write-up, design, hardware results and o
 git clone --recursive <this repo>      # or: git submodule update --init  (references only)
 pip install pyusb                      # + bind a USB-Blaster (v1) to WinUSB with Zadig on Windows;
                                        #   a USB-Blaster II already uses WinUSB: no Zadig needed
-python -m ajiserver -v                 # all USB-Blasters (v1 and II) on 127.0.0.1:1309
+pip install ftd2xx                     # only for Arrow USB Blasters on the D2XX backend
+                                       #   (FTDI's driver, no Zadig); not for libusb
+python -m ajiserver -v                 # all cables (Blasters v1/II, Arrow) on 127.0.0.1:1309
                                        #   (replaces Quartus' server)
 python -m ajiserver --list             # attached Blasters: USB-n name, USB location, serial
 python -m ajiserver --blaster 1-1.4.2  # serve only some (serial or USB location; repeatable)
@@ -40,32 +46,75 @@ jtagconfig --addserver 127.0.0.1:13090 X            # ...and register it with Qu
 python -m ajiserver --cable sim --port 13090 -v     # no hardware: simulated Blaster + chain
 python -m ajiserver --cable sim --sim-chain 0x02d020dd --sim-chain 0x02b140dd   # two of them
 python -m ajiserver --cable sim --sim-blaster2      # simulated USB-BlasterII (settable clock)
+python -m ajiserver --cable sim --sim-arrow         # simulated Arrow USB Blaster (MPSSE)
 python tools/aji_client.py 127.0.0.1:13090          # jtagconfig-like probe
 python tools/reconfig.py 127.0.0.1:13090            # PULSE_NCONFIG: reboot the FPGA from flash
-python tools/hwtest.py [--blaster SEL]  # USB-Blaster read-path stress test (server stopped)
+python tools/hwtest.py [--blaster SEL]  # read-path stress test (server stopped); --budgets
+                                       #   is the list of read budgets it sweeps
 python tools/hwtest.py --blaster <II> --budgets 512,1024,1400 --bits 65536
 python tools/hwtest.py --blaster <II> --budgets 1024 --clocks 24M,16M,6M,1M
+python tools/hwtest.py --blaster <Arrow serial> --budgets 8192 --clocks 30M,15M,6M
 python tests/test_sim.py               # or: python -m pytest tests -q
 ```
 
-If reads time out with your adapter, lower `--read-budget` (default 192, maximum 320).
-Clones drop data when too many TDO bytes are in flight (from ~300), so keep them at the
-default. A genuine Blaster works up to 320 and stalls from ~350. A higher budget only
-speeds up long readbacks, not programming or verifying. `--usb-latency` sets the FTDI
-latency timer (default 1 ms, the minimum). Every readback waits for it once, so 1 ms
-roughly halves the USB time of a readback compared to 2 ms.
+### Read budget
 
-A USB-Blaster II has its own budget: default 1024, maximum 1400 (it stalls at ~1.5 KiB),
-and reads at 14-17 Mbit/s. A larger `--read-budget` applies to Blaster IIs only;
-USB-Blasters are capped at 320. Only one program can open a Blaster II: Intel's JTAG
+The server sends reads ahead and collects their TDO later; the read budget is how many
+TDO bytes may be in flight. Above its limit an adapter stalls or loses data, and each kind
+has its own limit, so each has its own setting: `--read-budget KIND=N` (repeatable), or
+`--read-budget N` for every kind, capped at each kind's maximum. If reads time out or come
+back wrong, lower it. A higher budget only speeds up long readbacks, not programming.
+(`tools/hwtest.py --budgets` is something else: the budgets that test sweeps, to find
+these limits.)
+
+| KIND | Adapter | Default | Max | Measured |
+|---|---|---|---|---|
+| `usb-blaster` | USB-Blaster (v1) | 192 | 320 | genuine: 320 OK, stalls from ~350; clones drop data from ~300, keep them at the default |
+| `usb-blaster2` | USB-Blaster II | 1024 | 1400 | stalls at ~1.5 KiB; 768 at clocks below 16M |
+| `arrow-d2xx` | Arrow USB Blaster, FTDI's driver | 8192 | 32768 | 32768 OK; 8192 within 1-2% of its speed |
+| `arrow-libusb` | Arrow USB Blaster, libusb/WinUSB | 3072 | 6144 | 7680 OK, 8192 stalls |
+
+`--usb-latency` sets the FTDI latency timer (USB-Blaster and Arrow; default 1 ms, the
+minimum). Every readback waits for it once, so 1 ms roughly halves the USB time of a
+readback compared to 2 ms.
+
+### USB-Blaster II
+
+A USB-Blaster II reads at 14-17 Mbit/s. Only one program can open a Blaster II: Intel's JTAG
 server doesn't hold it while idle, but don't use the cable through both servers at once.
 Its name is the USB product string, e.g. `Cyclone 10 LP Evaluation Kit`, as with
 Intel's server. Its JTAG clock can be set like with Intel's server
 (`jtagconfig --setparam <n> JtagClock 6M`, or `--jtag-clock 6M` at start-up): 24M, 16M,
 or 12M/n (12M, 6M, 4M, 3M, 2.4M, 2M, ... down to 47k), rounded down. The default is
-24M. Below 16M, reads run at about 1 Mbit/s whatever the clock (USB-bound). A Blaster II that has no firmware yet gets Quartus' `blaster_6810.hex`
-(`--firmware`, or found under `$QUARTUS_ROOTDIR`) and is opened once it re-enumerates
-(untested: the kit used so far boots its firmware from EEPROM).
+24M. Below 16M, reads run at about 1 Mbit/s whatever the clock (USB-bound). A Blaster II
+that has no firmware yet gets Quartus' `blaster_6810.hex` (`--firmware`, or found under
+`$QUARTUS_ROOTDIR`) and is opened once it re-enumerates (untested: the kit used so far
+boots its firmware from EEPROM).
+
+### Arrow USB Blaster
+
+An Arrow USB Blaster is an FTDI FT2232H. The server supports **two backends** for it
+and picks one per cable by the driver it is bound to; `--list` shows which
+(`[d2xx]` or `[libusb]`). Both were tested on a CYC1000 with the same results (see
+`docs/ANALYSIS.md` 2c, 4c).
+- **D2XX: FTDI's own driver**, the one Windows installs and Arrow's software uses, via
+  the `ftd2xx` package. It needs no Zadig, and Arrow's software can use the cable again
+  once this server is stopped (only one program can hold it at a time). Its location is
+  `ftdi-<id>` (the FTDI location id of its USB port).
+- **libusb** (pyusb), like the USB-Blasters: on Linux and macOS (not tried yet),
+  or on Windows with "Arrow USB Blaster (Interface 0)", VID:PID `0403:6010`, bound to
+  WinUSB with Zadig. Interface 1 is the board's UART: leave it on FTDI's driver. Zadig's
+  driver applies to every device with that VID:PID and interface, so another FT2232H
+  cable on the PC (e.g. a Digilent one) may move to WinUSB too: switch it back in Device
+  Manager ("USB Serial Converter A"). Its location is the USB one, as for the Blasters.
+
+`ftd2xx` is imported only when an FTDI device is on FTDI's driver, so it isn't needed
+otherwise. The JTAG clock is 30M/n (30M, 15M, 10M, 7.5M, 6M, ... down to 458 Hz),
+rounded down, default 6M; all of these passed the stress test on a CYC1000, 30M
+included. It appears as `Arrow-USB-Blaster`, and the board's UART on the second
+channel stays a normal COM port.
+
+### Several cables, hot-plug, speculative reads
 
 `--speculate` (off by default) runs a read early when it can predict it, e.g. the
 65,536 reads of a flash Examine, and answers from the result if the client then
@@ -83,6 +132,10 @@ after a USB error. A new cable is added to the hardware list; an unplugged one d
 and its opens and locks are dropped (clients get `INVALID_OPEN_ID` / `BAD_HARDWARE`). Chain
 ids are never reused for another socket; a cable put back into the same socket gets its old
 chain id and, if free, its old `USB-n` name. The server also starts with no cable attached.
+Known problem: an Arrow USB Blaster on FTDI's driver (D2XX) replugged within one poll is
+not seen as replugged. The first operation after it fails, and the cable is then
+reopened, but clients' opens and locks are kept instead of dropped (`docs/ANALYSIS.md`
+section 5, item 11).
 
 ## Device names for the programmer GUI
 
@@ -118,7 +171,8 @@ Don't commit or redistribute the file (`device_table.tsv` is in `.gitignore`).
 - `server.py`: sessions, locks and command handlers.
 - `chain.py`: turns per-TAP operations into whole-chain scans.
 - `jtag/`: TAP state machine and engine.
-- `cable/`: USB-Blaster encoder (v1 and II), FT245 and FX2 USB transports, and simulator.
+- `cable/`: USB-Blaster encoder (v1 and II), FT245 and FX2 USB transports, MPSSE encoder
+  and D2XX transport (Arrow USB Blaster), and simulator.
 - `hotplug.py`: adds and removes cables while the server runs.
 - `tools/`: test client, hardware utilities, `dump_devices.py`.
 - `examples/device_table.tsv`: example `--device-table` file.

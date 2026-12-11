@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from aji_client import AjiClient, AjiError  # noqa: E402
 
-from ajiserver.cable.sim import SimBlasterTransport, make_sim_chain  # noqa: E402
+from ajiserver.cable.mpsse import MpsseCable, mpsse_clock  # noqa: E402
+from ajiserver.cable.sim import SimBlasterTransport, SimMpsseTransport, make_sim_chain  # noqa: E402
 from ajiserver.cable.usb_blaster import UsbBlasterCable  # noqa: E402
 from ajiserver.chain import ChainController  # noqa: E402
 from ajiserver.jtag.engine import JtagEngine  # noqa: E402
@@ -28,10 +29,14 @@ SPEC = f"{FPGA:#x},{HPS:#x}:4"       # position 0 = FPGA (nearest TDO)
 USER1 = 0x00E
 
 
-def make_ctrl(spec: str = SPEC, budget: int = 256, blaster2: bool = False):
+def make_ctrl(spec: str = SPEC, budget: int = 256, blaster2: bool = False,
+              arrow: bool = False):
     sim = make_sim_chain(spec)
-    engine = JtagEngine(UsbBlasterCable(SimBlasterTransport(sim, blaster2=blaster2),
-                                        read_budget=budget, copy_tdo=blaster2))
+    if arrow:
+        engine = JtagEngine(MpsseCable(SimMpsseTransport(sim), read_budget=budget))
+    else:
+        engine = JtagEngine(UsbBlasterCable(SimBlasterTransport(sim, blaster2=blaster2),
+                                            read_budget=budget, copy_tdo=blaster2))
     engine.init()
     return ChainController(engine), sim
 
@@ -196,6 +201,204 @@ def test_tck_override():
         st.stop()
 
 
+def test_mpsse_scans():
+    """The MPSSE encoder (Arrow USB Blaster): byte, bit and TMS commands carry every
+    scan length, with reads split by a tiny read budget and write-only scans between."""
+    for budget in (1, 3, 8192):
+        ctrl, sim = make_ctrl(budget=budget, arrow=True)
+        assert [(d.idcode, d.irlen) for d in ctrl.scan()] == [(FPGA, 10), (HPS, 4)]
+        ctrl.access_ir(0, USER1)
+        for n in (1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1003):
+            sim.devices[0].regs[USER1] = [n, 0]
+            v1, v2 = random.getrandbits(n), random.getrandbits(n)
+            ctrl.access_dr(0, USER1, n, v1, True, end=8)
+            assert ctrl.access_dr(0, USER1, n, v2, True, end=8) == v1, (budget, n)
+            ctrl.access_dr(0, USER1, n, v1, False, end=8)                # write-only
+            assert ctrl.access_dr(0, USER1, n, 0, True, end=8) == v1, (budget, n)
+        ctrl.e.raw(0b11111, 0, 5, False)                                  # ANY_SEQUENCE
+        ctrl.delay_us(1)
+        assert ctrl.access_dr(1, 0b1110, 32, 0, True, end=8) == HPS
+        t = ctrl.e.cable.t
+        assert (t.pins, t.dir) == (0x08, 0x0B)          # TMS high, TCK/TDI/TMS outputs
+
+
+def test_mpsse_clock_raw_reads():
+    """ANY_SEQUENCE with reads: runs of constant TDI become TMS commands of up to 7
+    bits each; TDO comes back top-aligned and is reassembled in order."""
+    ctrl, sim = make_ctrl(arrow=True)
+    ctrl.scan()
+    e = ctrl.e
+    e.goto(e.state.__class__.RUN_TEST_IDLE)
+    # RTI -> Select-DR -> Capture-DR -> Shift-DR, then 32 bits (TDI varies) with
+    # TMS=0, the last with TMS=1 -> Exit1-DR -> Update-DR -> RTI.
+    tdi = random.getrandbits(32)
+    tms = 0b001 | (1 << 34) | (0b11 << 35)
+    tdo, _ = e.raw(tms, tdi << 3, 38, True)
+    assert (tdo >> 3) & 0xFFFFFFFF == FPGA                 # IDCODE out while shifting
+
+
+def test_mpsse_clock_rounding():
+    """TCK = 60 MHz / (2 (1 + d)), the fastest one not above the request."""
+    for hz, want, div in ((40_000_000, 30_000_000, 0), (30_000_000, 30_000_000, 0),
+                          (16_000_000, 15_000_000, 1), (10_000_000, 10_000_000, 2),
+                          (7_000_000, 6_000_000, 4), (1_000_000, 1_000_000, 29),
+                          (1, 457, 65535)):
+        assert mpsse_clock(hz) == (want, div), hz
+    ctrl, _ = make_ctrl(arrow=True)
+    cable, t = ctrl.e.cable, ctrl.e.cable.t
+    assert t.div == 4 and cable.clock_hz == 6_000_000            # default 6 MHz
+    assert cable.set_clock(16_000_000) == 15_000_000 and t.div == 1
+    assert cable.round_clock(7_000_000) == 6_000_000 and t.div == 1
+    assert [d.idcode for d in ctrl.scan()] == [FPGA, HPS]
+    v1 = UsbBlasterCable(SimBlasterTransport(make_sim_chain(SPEC)))
+    assert v1.round_clock(24_000_000) == 6_000_000 and v1.clock_hz == 6_000_000
+    assert v1.set_clock(24_000_000) == 6_000_000 and v1.clock_hz == 6_000_000
+
+
+def test_mpsse_jtagclock_parameter_and_override():
+    def setp(c, name, v):
+        assert c.transact([(Cmd.SET_PARAMETER, [("i", 1), ("s", name), ("i", v)])],
+                          check=False)
+
+    def getp(c):
+        return c.transact([(Cmd.GET_PARAMETER, [("i", 1), ("s", "JtagClock")])])[0].int()
+
+    st = ServerThread(arrow=True)
+    try:
+        t = st.ctrl.e.cable.t
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+        assert getp(c) == 6_000_000
+        setp(c, "JtagClock", 7_000_000)
+        assert getp(c) == 6_000_000 and t.div == 4
+        setp(c, "JtagClock", 10_000_000)
+        assert getp(c) == 10_000_000 and t.div == 2
+        setp(c, "Set_TCK_Frequency_KHz", 100)
+        setp(c, "Set_TCK_Frequency_Control", 1)
+        assert getp(c) == 100_000 and t.div == 299
+        setp(c, "JtagClock", 16_000_000)                    # deferred until the end
+        assert t.div == 299
+        c.lock_chain(1)
+        _, _, devs = c.read_chain(1, scan=True)
+        assert [d["idcode"] for d in devs] == [FPGA, HPS]
+        c.unlock_chain(1)
+        setp(c, "Set_TCK_Frequency_Control", 0)
+        assert getp(c) == 15_000_000 and t.div == 1
+        c.s.close()
+    finally:
+        st.stop()
+
+
+def test_mpsse_recovers_after_transfer_dies_mid_command():
+    """A write that fails half way leaves the MPSSE inside a command waiting for its
+    data.  Recovery resets the MPSSE and checks it answers before going on."""
+    ctrl, sim = make_ctrl(arrow=True)
+    ctrl.scan()
+    t = ctrl.e.cable.t
+    real = t.write
+
+    stuck, resets = [], []
+    real_reset = t.reset_mpsse
+
+    def dying(data):
+        real(data[:len(data) // 2])
+        stuck.append(bool(t.buf))                   # MPSSE left mid-command
+        t.write = real
+        raise TimeoutError("sim: write timed out")
+
+    def reset():
+        resets.append(1)
+        real_reset()
+    t.reset_mpsse = reset
+
+    ctrl.access_ir(0, USER1)
+    sim.devices[0].regs[USER1] = [4000, 0]
+    t.write = dying
+    try:
+        ctrl.access_dr(0, USER1, 4000, random.getrandbits(4000), True, end=8)
+        raise AssertionError("failed transfer not reported")
+    except TimeoutError:
+        pass
+    assert stuck == [True] and resets               # the cable reset the MPSSE
+    ctrl.recover()                                  # what the server does next
+    assert [d.idcode for d in ctrl.scan()] == [FPGA, HPS]
+    ctrl.access_ir(0, USER1)
+    v = random.getrandbits(4000)
+    ctrl.access_dr(0, USER1, 4000, v, False, end=8)
+    assert ctrl.access_dr(0, USER1, 4000, 0, True, end=8) == v
+
+
+def test_arrow_discovery_keeps_open_cable():
+    """On Windows (WinUSB) the strings of a cable we hold can't be read through a
+    second handle.  Discovery must still list it (same location, same address), or
+    hot-plug drops it on every poll; a replug (new address) must look new, and
+    ftd2xx must not be imported for it."""
+    import usb.core
+    from ajiserver.cable import arrow
+
+    class Dev:
+        bus, port_numbers, idProduct, bcdDevice = 4, (8,), 0x6010, 0x0700
+
+        def __init__(self, address, product="Arrow USB Blaster", serial="AR2E3CW9"):
+            self.address, self._product, self._serial, self.busy = address, product, serial, False
+
+        def _get(self, v):
+            if self.busy:
+                raise usb.core.USBError("access denied")
+            return v
+        product = property(lambda self: self._get(self._product))
+        serial_number = property(lambda self: self._get(self._serial))
+
+    attached = [Dev(8)]
+    real_find, real_d2xx = usb.core.find, arrow._find_d2xx
+    d2xx_calls = []
+    usb.core.find = lambda find_all=False, idVendor=None: list(attached)
+    arrow._find_d2xx = lambda: d2xx_calls.append(1) or []
+    arrow._seen.clear()
+    try:
+        first = arrow.find_arrow()
+        assert [(i.location, i.address, i.serial, i.transport) for i in first] == \
+            [("4-8", 8, "AR2E3CW9", "libusb")]
+        attached[0].busy = True                          # we opened it
+        assert arrow.find_arrow() == first and not d2xx_calls
+        attached[:] = [Dev(9)]                           # replugged: new address
+        attached[0].busy = True                          # ... and strings unreadable
+        assert arrow.find_arrow() == [] and d2xx_calls   # not taken for the old cable
+        attached[0].busy = False
+        assert [i.address for i in arrow.find_arrow()] == [9]
+        attached[:] = [Dev(10, product="Digilent Adept USB Device")]
+        assert arrow.find_arrow() == []                  # other FTDI devices ignored
+    finally:
+        usb.core.find, arrow._find_d2xx = real_find, real_d2xx
+        arrow._seen.clear()
+
+
+def test_read_budget_per_adapter_kind():
+    """--read-budget KIND=N sets one adapter kind; a plain N sets every kind, capped at
+    each kind's maximum; unset kinds keep their own default."""
+    import argparse
+    from ajiserver.__main__ import READ_BUDGETS, budget_for, parse_budget
+
+    def args(*vals):
+        return argparse.Namespace(read_budget=[parse_budget(v) for v in vals] or None)
+
+    defaults = {k: d for k, (d, _) in READ_BUDGETS.items()}
+    assert {k: budget_for(args(), k) for k in READ_BUDGETS} == defaults
+    a = args("usb-blaster=256", "ARROW-libusb=4096")
+    assert budget_for(a, "usb-blaster") == 256 and budget_for(a, "arrow-libusb") == 4096
+    assert budget_for(a, "usb-blaster2") == defaults["usb-blaster2"]
+    a = args("1024")                                    # every kind, capped
+    assert [budget_for(a, k) for k in ("usb-blaster", "usb-blaster2", "arrow-d2xx",
+                                       "arrow-libusb")] == [320, 1024, 1024, 1024]
+    a = args("10000", "usb-blaster2=512")               # a kind's own value wins
+    assert budget_for(a, "usb-blaster2") == 512 and budget_for(a, "arrow-d2xx") == 10000
+    for bad in ("usb-blaster=321", "arrow-libusb=8192", "nope=1", "0", "40000", "x"):
+        try:
+            parse_budget(bad)
+            raise AssertionError(f"accepted {bad!r}")
+        except argparse.ArgumentTypeError:
+            pass
+
+
 def test_blaster2_sim_needs_copy_tdo():
     """The simulated Blaster II really withholds TDO from a v1-style cable."""
     sim = make_sim_chain(SPEC)
@@ -235,10 +438,10 @@ class ServerThread:
     self.ctrl / self.sim are the first one's."""
 
     def __init__(self, spec: str = SPEC, *more_specs: str, speculate: bool = False,
-                 blaster2: bool = False) -> None:
+                 blaster2: bool = False, arrow: bool = False) -> None:
         self.ctrls, self.sims = [], []
         for sp in (spec, *more_specs):
-            ctrl, sim = make_ctrl(sp, blaster2=blaster2)
+            ctrl, sim = make_ctrl(sp, blaster2=blaster2, arrow=arrow)
             sim.devices[0].regs[USER1] = [64, 0]
             self.ctrls.append(ctrl)
             self.sims.append(sim)

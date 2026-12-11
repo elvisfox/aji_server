@@ -84,6 +84,8 @@ B2_MODE_BASE = 0x10         # bit 4, always set: without it the generator's TDO 
 B2_DIV = 0x18               # USB-Blaster II: + arg d, clock generator = 12 MHz / d
 B2_CLK = 0x1A               # USB-Blaster II: + arg n, n TCK cycles at 12 MHz / d
 B2_CLK_READ = 0x5A          # same, returning one TDO byte per cycle
+FIXED_TCK = 6_000_000       # USB-Blaster (v1): ~6 MHz (its CPLD runs from 12 MHz,
+                            # two cycles per TCK), not settable
 B2_FAST = 24_000_000
 B2_MID = 16_000_000
 B2_GEN = 12_000_000         # clock generator base
@@ -168,8 +170,10 @@ class UsbBlasterCable:
         self.out = bytearray()
         self.reads = _Reads()
         self.pins = IDLE           # last pin state sent (TCK always low between ops)
-        # USB-Blaster II clock: Hz, 0x19 argument, divider (0 = full-speed byte stream)
-        self.clock_hz, self._mode, self._div = B2_FAST, 0, 0
+        # USB-Blaster II clock: Hz, 0x19 argument, divider (0 = full-speed byte stream);
+        # a v1 has a fixed clock
+        self.clock_hz = B2_FAST if copy_tdo else FIXED_TCK
+        self._mode, self._div = 0, 0
         self._slow_cache: dict[tuple[int, int, bool], tuple[bytes, int]] = {}
 
     # ------------------------------------------------------------ lifecycle
@@ -181,13 +185,16 @@ class UsbBlasterCable:
             self._apply_clock()
             self._send()
 
-    def supports_clock(self) -> bool:
-        return self.copy_tdo
+    def round_clock(self, hz: int) -> int:
+        """The TCK set_clock(hz) would use (a v1's clock is fixed)."""
+        return blaster2_clock(hz)[0] if self.copy_tdo else FIXED_TCK
 
     def set_clock(self, hz: int) -> int:
-        """Set TCK (USB-Blaster II only); returns the frequency actually used."""
+        """Set TCK; returns the frequency actually used.  A v1's clock is fixed: it
+        stays as it is (clients learn the result by reading JtagClock back)."""
         if not self.copy_tdo:
-            raise NotImplementedError("the USB-Blaster (v1) has a fixed TCK")
+            log.debug("USB-Blaster: TCK fixed at %d Hz (requested %d Hz)", FIXED_TCK, hz)
+            return FIXED_TCK
         self.flush()
         self.clock_hz, self._mode, self._div = blaster2_clock(hz)
         self._apply_clock()

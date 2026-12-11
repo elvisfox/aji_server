@@ -38,7 +38,7 @@ class CableManager:
         self.ids: dict[str, int] = {}       # location -> chain id, kept after unplug
         self.names: dict[str, int] = {}     # location -> last USB-n index
         self.failed: set[str] = set()       # locations whose open failed (logged once)
-        self.clock_hz = clock_hz            # TCK for cables that can set it (None: theirs)
+        self.clock_hz = clock_hz            # TCK to set on each cable (None: its default)
         self.clocks: dict[str, int] = {}    # location -> TCK last used, kept after unplug
         self._wake: asyncio.Event | None = None
         self._lock = asyncio.Lock()
@@ -101,7 +101,7 @@ class CableManager:
             return
         cable = engine.cable
         want = self.clocks.get(loc, self.clock_hz)
-        if want and getattr(cable, "supports_clock", lambda: False)():
+        if want:
             try:
                 await asyncio.to_thread(cable.set_clock, want)
             except Exception as e:              # noqa: BLE001
@@ -119,8 +119,6 @@ class CableManager:
 
     async def _remove(self, loc: str, why: str) -> None:
         chain, _ = self.live.pop(loc)
-        cable = chain.clock_cable()
-        if cable is not None:
-            self.clocks[loc] = cable.clock_hz
+        self.clocks[loc] = chain.cable.clock_hz
         log.info("cable %s: chain %d [%s] at %s", why, chain.id, chain.port, loc)
         await self.state.remove_chain(chain)
