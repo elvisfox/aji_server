@@ -196,6 +196,46 @@ written from these observations.
   `Blaster2UsbTransport.read` never asks for more than is still expected (rounded up to
   whole packets) and gives each request the whole remaining timeout.
 
+## 2b. USB-Blaster II JTAG clock (observed on hardware)
+
+Worked out by talking to the adapter from our own code and observing how it behaves.
+The TCK rate was measured by timing long write-only shifts: USB 2.0 is about 10× faster
+than 24 MHz TCK, so the timing reflects TCK. Results were checked by reading the
+IDCODE and with BYPASS loopback. Bytes with OE (bit 5) clear are commands that take one
+argument byte; 0x5F (send TDO) is another.
+
+| Command | Meaning | Evidence |
+|---|---|---|
+| `19 m` | bit 0: shift blocks and pin bytes run at 16 MHz instead of 24 MHz. Bit 4 must be set: with `19 00`, TDO from the clock generator read back as all ones | shift throughput 22 → 15 MHz; other bits made no difference to it |
+| `18 d` | clock generator = 12 MHz / d | `1A` rate = 12/d MHz for every d tried (1, 2, 3, 4, 6, 12, 30, 120) |
+| `1A n` / `5A n` | n TCK cycles (1..255) from the generator, TMS/TDI from the last pin byte; `5A` returns n bytes, TDO in bit 0, sampled before each rising edge | IDCODE read at 12, 6 MHz and 100 kHz |
+
+`19`/`18` are adapter state: they stay set across closing and reopening the device.
+With `18 00`, `1A` runs extremely slowly (about 3.6 M cycles took minutes), so a divider
+of 0 is never used.
+
+Quartus' own JTAG server offers only certain fixed clocks: 24M, 16M and 6M downward;
+`jtagconfig --setparam` with 8-12M reads back 6M. We found no reason to limit it that
+way, because every divider we tried passed the stress test. So all dividers (d = 1..255) are
+deliberately allowed, 12 MHz included.
+
+**Our implementation** (`UsbBlasterCable.set_clock`, `blaster2_clock`): 24 MHz and 16 MHz
+use the normal byte stream (at 16 MHz each pin-byte cycle gets an extra low byte, a
+conservative choice: pin-byte timing at 16 MHz was not measured). Below 16 MHz every TCK goes through the generator: per byte of TDI, a pin
+byte where TDI changes and one `1A`/`5A` per run of equal bits (cached per byte value).
+A request is rounded down to 24M, 16M or 12M/d (d = 1..255: 12M, 6M, 4M, 3M, 2.4M, 2M, ...,
+47 kHz). The clock is set again on every open (a previous user may have left another
+setting) and after a resync. Through `5A` the adapter stalls with fewer TDO bytes waiting: 896 passed and
+1024 stalled. The read budget is therefore capped at 768 in this mode.
+
+`tools/hwtest.py --clocks 24M,16M,12M,6M,...,100k --budgets 1024 --bits 65536`: all OK, reads at
+14.1 (24M), 10.4 (16M), 1.23 (12M), 1.08 (6M), 0.59 (1M), 0.31 (400k), 0.09 (100k) Mbit/s.
+Below 16 MHz throughput is bounded by USB (one TDO byte per bit read, two to three command
+bytes per bit), not by TCK. Quartus 25.1 through the server: `jtagconfig --setparam /
+--getparam` (10M → 6M before 12M was enabled, 1M, 100k, 24M); SOF at 6M and 1M (6.5 s for
+the 10CL025's ~5.6 Mbit, as expected at 1 MHz); hub nodes at 100k; SignalTap at 1M;
+System Console ISSP at 400k.
+
 ---
 
 ## 3. Glue mapping
@@ -676,10 +716,11 @@ Findings:
 7. Multiple cables and hot-plug work (see 4a). Not implemented: `ADD/REMOVE_HARDWARE`
    (clients adding cables by hand) and `WATCH_DATA`.
    A board swapped or power-cycled behind a cable is picked up by the next autoscan.
-8. **`JtagClock`:** (a USB-Blaster II runs at its default TCK; how to change it is not
-   known yet.) `GET_PARAMETER` returns a fixed 6 MHz, and `SET_PARAMETER` stores the
-   value without applying it. Intel's jtagserver 25.1 answers `GET_PARAMETER JtagClock` on a
-   USB-Blaster with an error (and `jtagconfig --debug` then prints no clock line). The GUI and
-   the tools work either way. Consider matching Intel (error), or implementing a real clock
-   divider.
+8. **`JtagClock`:** a USB-Blaster II applies it (see 2b; `--jtag-clock` for the start-up
+   value, kept per USB socket across replugs). The `SET_PARAMETER` reply carries only a
+   status, so a client learns the rounded value by reading it back with `GET_PARAMETER`
+   (as `jtagconfig --getparam` does). On a USB-Blaster (v1), whose TCK is fixed, a write is
+   accepted and ignored, and reads always return 6 MHz. Intel's jtagserver 25.1 answers
+   `GET_PARAMETER JtagClock` on a USB-Blaster with an error instead (`jtagconfig --debug`
+   then prints no clock line). The GUI and the tools work either way.
 9. ANY_SEQUENCE is fully bit-banged. Long TMS=0 runs could use byte-shift.

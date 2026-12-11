@@ -84,6 +84,77 @@ def test_blaster2_copy_tdo():
         assert ctrl.access_dr(1, 0b1110, 32, 0, True, end=8) == HPS
 
 
+def test_blaster2_clock_modes():
+    """Every USB-Blaster II clock mode moves the same data: 24 / 16 MHz through
+    shift blocks, 12 MHz / d only through the clock generator (0x1A / 0x5A)."""
+    from ajiserver.cable.usb_blaster import blaster2_clock
+    for hz, mode, div in ((24_000_000, 0, 0), (16_000_000, 1, 0), (15_000_000, 0, 1),
+                          (10_000_000, 0, 2), (5_000_000, 0, 3),
+                          (1_000_000, 0, 12), (1_000, 0, 255)):
+        assert blaster2_clock(hz)[1:] == (mode, div)
+        ctrl, sim = make_ctrl(budget=64, blaster2=True)
+        t = ctrl.e.cable.t
+        assert ctrl.e.cable.set_clock(hz) == blaster2_clock(hz)[0]
+        assert (t.mode, t.div) == (0x10 | mode, div)
+        before = dict(t.clocks_by)
+        sim.devices[0].regs[USER1] = [1003, 0]
+        assert [(d.idcode, d.irlen) for d in ctrl.scan()] == [(FPGA, 10), (HPS, 4)]
+        ctrl.access_ir(0, USER1)
+        v1, v2 = random.getrandbits(1003), random.getrandbits(1003)
+        ctrl.access_dr(0, USER1, 1003, v1, True, end=8)
+        assert ctrl.access_dr(0, USER1, 1003, v2, True, end=8) == v1
+        ctrl.access_dr(0, USER1, 1003, 0, False, end=8)                  # write-only
+        assert ctrl.access_dr(0, USER1, 1003, 0, True, end=8) == 0
+        ctrl.e.raw(0b11111, 0, 5, False)                                  # ANY_SEQUENCE
+        ctrl.delay_us(1)                                                  # DELAY
+        assert ctrl.access_dr(1, 0b1110, 32, 0, True, end=8) == HPS
+        used = {k: t.clocks_by[k] - before[k] for k in before}
+        if div:
+            assert used["shift"] == 0 and used["pin"] == 0 and used["gen"] > 4000, used
+        else:
+            assert used["gen"] == 0 and used["shift"] > 3000, used
+
+
+def test_jtagclock_parameter():
+    """SET_PARAMETER JtagClock sets a USB-Blaster II's TCK (rounded down to what it
+    supports); GET_PARAMETER reports it.  A USB-Blaster (v1) keeps a fixed value."""
+    def setp(c, v):
+        return c.transact([(Cmd.SET_PARAMETER, [("i", 1), ("s", "JtagClock"), ("i", v)])],
+                          check=False)
+
+    def getp(c):
+        return c.transact([(Cmd.GET_PARAMETER, [("i", 1), ("s", "JtagClock")])])[0].int()
+
+    st = ServerThread(blaster2=True)
+    try:
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+        assert getp(c) == 24_000_000
+        setp(c, 10_000_000)
+        assert getp(c) == 6_000_000                              # rounded down
+        t = st.ctrl.e.cable.t
+        assert t.div == 2
+        setp(c, 400_000)
+        assert getp(c) == 400_000 and t.div == 30
+        c.lock_chain(1)
+        _, _, devs = c.read_chain(1, scan=True)                  # still scans at 400 kHz
+        assert [d["idcode"] for d in devs] == [FPGA, HPS]
+        c.unlock_chain(1)
+        setp(c, 30_000_000)
+        assert getp(c) == 24_000_000 and (t.mode, t.div) == (0x10, 0)
+        c.s.close()
+    finally:
+        st.stop()
+    st = ServerThread()
+    try:
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+        assert getp(c) == 6_000_000                              # v1: fixed TCK
+        assert setp(c, 1_000_000)                                # write accepted ...
+        assert getp(c) == 6_000_000                              # ... read back: still 6 MHz
+        c.s.close()
+    finally:
+        st.stop()
+
+
 def test_blaster2_sim_needs_copy_tdo():
     """The simulated Blaster II really withholds TDO from a v1-style cable."""
     sim = make_sim_chain(SPEC)
@@ -122,10 +193,11 @@ class ServerThread:
     """Server on a random port.  One simulated cable per spec (chain ids 1, 2, ...);
     self.ctrl / self.sim are the first one's."""
 
-    def __init__(self, spec: str = SPEC, *more_specs: str, speculate: bool = False) -> None:
+    def __init__(self, spec: str = SPEC, *more_specs: str, speculate: bool = False,
+                 blaster2: bool = False) -> None:
         self.ctrls, self.sims = [], []
         for sp in (spec, *more_specs):
-            ctrl, sim = make_ctrl(sp)
+            ctrl, sim = make_ctrl(sp, blaster2=blaster2)
             sim.devices[0].regs[USER1] = [64, 0]
             self.ctrls.append(ctrl)
             self.sims.append(sim)

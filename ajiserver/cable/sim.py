@@ -107,7 +107,10 @@ class SimBlasterTransport:
 
     With ``blaster2=True`` it behaves like a USB-Blaster II: TDO is held until the
     0x5F command byte (or until a whole 512-byte packet is ready), and a read that
-    asks for more than was released fails.
+    asks for more than was released fails.  It also takes the clock commands
+    0x19/0x18 (recorded in ``mode`` / ``div``) and 0x1A/0x5A n (n clocks with the
+    last pin byte's TMS/TDI, 0x5A returning one TDO byte per clock), and counts
+    clocks by how they were made (``clocks_by``: 'shift', 'pin', 'gen').
     """
 
     PKT2 = 512
@@ -119,8 +122,13 @@ class SimBlasterTransport:
         self.rx = bytearray()
         self.tck = 0
         self.tms = 0
+        self.tdi = 0
         self.sh_left = 0
         self.sh_read = False
+        self.cmd: int | None = None         # Blaster II command waiting for its argument
+        self.mode = 0
+        self.div = 0
+        self.clocks_by = {"shift": 0, "pin": 0, "gen": 0}
 
     def open(self) -> None: ...
     def close(self) -> None: ...
@@ -155,10 +163,34 @@ class SimBlasterTransport:
                 if self.sh_read:
                     self._tdo(v)
                 self.sh_left -= 1
+                self.clocks_by["shift"] += 8
+                continue
+            if self.cmd is not None:
+                cmd, self.cmd = self.cmd, None
+                if cmd == 0x19:
+                    self.mode = b
+                elif cmd == 0x18:
+                    self.div = b
+                else:                               # 0x1A / 0x5A: b clocks
+                    if not self.div:
+                        raise AssertionError("sim: clock generator used with divider 0")
+                    if not self.mode & 0x10:
+                        # On hardware the generator's TDO read back all ones without it.
+                        raise AssertionError("sim: clock generator used without 0x19 bit 4")
+                    if b == 0:
+                        raise AssertionError("sim: clock command with count 0")
+                    for _ in range(b):
+                        if cmd == 0x5A:
+                            self._tdo(ch.tdo)
+                        ch.clock(self.tms, self.tdi)
+                    self.clocks_by["gen"] += b
                 continue
             if self.blaster2 and b == 0x5F:
                 self.rx += self.held
                 self.held.clear()
+                continue
+            if self.blaster2 and b in (0x19, 0x18, 0x1A, 0x5A):
+                self.cmd = b
                 continue
             if b & 0x80:
                 self.sh_left = b & 0x3F
@@ -169,7 +201,8 @@ class SimBlasterTransport:
                 self._tdo(ch.tdo)                   # sample before the edge
             if tck and not self.tck:
                 ch.clock(tms, tdi)
-            self.tck, self.tms = tck, tms
+                self.clocks_by["pin"] += 1
+            self.tck, self.tms, self.tdi = tck, tms, tdi
 
     def read(self, n: int) -> bytes:
         if len(self.rx) < n:

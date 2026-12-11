@@ -50,6 +50,20 @@ def budget_for(args: argparse.Namespace, blaster2: bool) -> int:
     return args.read_budget
 
 
+def parse_hz(text: str) -> int:
+    """'6M', '400k', '1.5M' or plain Hz, as jtagconfig --setparam accepts."""
+    t = text.strip().lower().removesuffix("hz")
+    mult = {"k": 1_000, "m": 1_000_000}.get(t[-1:], 1)
+    num = t[:-1] if mult != 1 else t
+    try:
+        hz = int(float(num) * mult)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a frequency: {text!r}") from None
+    if hz <= 0:
+        raise argparse.ArgumentTypeError("frequency must be > 0")
+    return hz
+
+
 def blaster_manager(args: argparse.Namespace, state: ServerState) -> CableManager:
     """USB-Blasters (v1 and II): all attached, or those matching --blaster (serial or
     location)."""
@@ -79,7 +93,8 @@ def blaster_manager(args: argparse.Namespace, state: ServerState) -> CableManage
         return _engine(FtdiUsbTransport(location=info.location, latency_ms=args.usb_latency),
                        budget_for(args, False))
 
-    return CableManager(state, discover, opener, prefix="USB", hw_name="USB-Blaster")
+    return CableManager(state, discover, opener, prefix="USB", hw_name="USB-Blaster",
+                        clock_hz=args.jtag_clock)
 
 
 async def amain(args: argparse.Namespace) -> None:
@@ -139,6 +154,11 @@ def main() -> None:
                    help="device names / IR lengths by IDCODE (see tools/dump_devices.py "
                         "and examples/device_table.tsv); the vendor's programmer GUI "
                         "needs its own names to recognise a device")
+    p.add_argument("--jtag-clock", type=parse_hz, metavar="HZ",
+                   help="TCK for USB-Blaster IIs, e.g. 6M or 400k: 24M, 16M, or 12M/n "
+                        "(12M down to 47k), rounded down. Default: 24M. Clients can change "
+                        "it per cable (jtagconfig --setparam <n> JtagClock 6M). The "
+                        "USB-Blaster (v1) has a fixed clock")
     p.add_argument("--read-budget", type=int, default=None,
                    help=f"max TDO bytes in flight. USB-Blaster: default {READ_BUDGET}, max "
                         f"{MAX_READ_BUDGET} (clones may drop data above ~300, keep them at "

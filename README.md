@@ -43,6 +43,7 @@ python tools/aji_client.py 127.0.0.1:13090          # jtagconfig-like probe
 python tools/reconfig.py 127.0.0.1:13090            # PULSE_NCONFIG: reboot the FPGA from flash
 python tools/hwtest.py [--blaster SEL]  # USB-Blaster read-path stress test (server stopped)
 python tools/hwtest.py --blaster <II> --budgets 512,1024,1400 --bits 65536
+python tools/hwtest.py --blaster <II> --budgets 1024 --clocks 24M,16M,6M,1M
 python tests/test_sim.py               # or: python -m pytest tests -q
 ```
 
@@ -58,7 +59,10 @@ and reads at 14-17 Mbit/s. A larger `--read-budget` applies to Blaster IIs only;
 USB-Blasters are capped at 320. Only one program can open a Blaster II: Intel's JTAG
 server doesn't hold it while idle, but don't use the cable through both servers at once.
 Its name is the USB product string, e.g. `Cyclone 10 LP Evaluation Kit`, as with
-Intel's server. A Blaster II that has no firmware yet gets Quartus' `blaster_6810.hex`
+Intel's server. Its JTAG clock can be set like with Intel's server
+(`jtagconfig --setparam <n> JtagClock 6M`, or `--jtag-clock 6M` at start-up): 24M, 16M,
+or 12M/n (12M, 6M, 4M, 3M, 2.4M, 2M, ... down to 47k), rounded down. The default is
+24M. Below 16M, reads run at about 1 Mbit/s whatever the clock (USB-bound). A Blaster II that has no firmware yet gets Quartus' `blaster_6810.hex`
 (`--firmware`, or found under `$QUARTUS_ROOTDIR`) and is opened once it re-enumerates
 (untested: the kit used so far boots its firmware from EEPROM).
 

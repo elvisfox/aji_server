@@ -23,6 +23,9 @@ from .protocol import (AUTH_MD5, AUTH_NONE, PROTOCOL_VERSION, SERVER_ALLOW_REMOT
 
 log = logging.getLogger(__name__)
 
+# TCK of cables whose clock cannot be set: the USB-Blaster (v1) shifts at ~6 MHz
+# (its CPLD runs from a 12 MHz clock; two cycles per TCK).
+FIXED_TCK = 6_000_000
 SERVER_INFO = "pyajiserver 0.1 (USB-Blaster)"
 FIRST_OPEN_ID = 0x1000          # keep open ids disjoint from chain ids (UNLOCK_LOCK_DEVICE)
 INFINITE = 0x7FFFFFFF
@@ -101,7 +104,7 @@ class HwChain:
         self.owner: object = None           # Session (chain lock) or OpenHandle (device lock)
         self.cond = asyncio.Condition()
         self.tag = 0                        # 0 = never scanned
-        self.params: dict[str, int] = {"JtagClock": 6_000_000}
+        self.params: dict[str, int] = {"JtagClock": FIXED_TCK}
         self.dead = False                   # cable removed (hot-unplug)
         self.seq = 0                        # runs started (speculation checks it)
         self.on_error = None                # called after a hardware error (hot-plug check)
@@ -131,6 +134,12 @@ class HwChain:
                 log.warning("chain %d [%s]: recovery failed: %s", self.id, self.port, e2)
                 log.debug("recovery failure details", exc_info=True)
             raise ChainError(Err.BAD_HARDWARE, str(e)) from e
+
+    def clock_cable(self):
+        """The cable if its TCK can be set (USB-Blaster II), else None."""
+        cable = getattr(getattr(self.ctrl, "e", None), "cable", None)
+        supports = getattr(cable, "supports_clock", None)
+        return cable if supports is not None and supports() else None
 
     def held_by(self, session: "Session") -> bool:
         o = self.owner
@@ -659,6 +668,21 @@ class Session:
     async def h_set_parameter(self, rd: Reader, w: Writer) -> int:
         chain = self.chain(rd.int())
         name, value = rd.string(), rd.int()
+        if name == "JtagClock" and chain.clock_cable() is not None:
+            # Applied between operations on the chain's worker thread; no lock needed
+            # (jtagconfig --setparam sends it without one).  The reply is just the status;
+            # GET_PARAMETER then reports the frequency actually used.
+            if value <= 0:
+                return Err.INVALID_PARAMETER
+            chain.params[name] = await chain.run(chain.clock_cable().set_clock, value)
+            log.info("SET_PARAMETER JtagClock = %d -> %d Hz", value, chain.params[name])
+            return Err.NO_ERROR
+        if name == "JtagClock":
+            # USB-Blaster (v1): fixed TCK.  Accept the write, keep reporting the real
+            # clock: clients learn the result only by reading it back (GET_PARAMETER).
+            log.info("SET_PARAMETER JtagClock = %d: fixed at %d Hz on this cable",
+                     value, FIXED_TCK)
+            return Err.NO_ERROR
         log.info("SET_PARAMETER %s = %d (stored, not applied)", name, value)
         chain.params[name] = value
         return Err.NO_ERROR
@@ -666,6 +690,10 @@ class Session:
     async def h_get_parameter(self, rd: Reader, w: Writer) -> int:
         chain = self.chain(rd.int())
         name = rd.string()
+        if name == "JtagClock":
+            cable = chain.clock_cable()
+            w.int(cable.clock_hz if cable is not None else FIXED_TCK)
+            return Err.NO_ERROR
         if name not in chain.params:
             log.info("GET_PARAMETER %s: unknown", name)
             return Err.UNIMPLEMENTED

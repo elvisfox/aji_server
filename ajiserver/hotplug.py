@@ -5,7 +5,8 @@ chains the server stops listing (libaji_client refresh_hardware).  Clients
 derive a persistent_id from the chain id, so ids are never reused for another
 USB location: a stale id must not silently reach a different board.  A cable
 put back into the same socket gets its old chain id and, if free, its old
-port name (USB-n) again.
+port name (USB-n) again.  Likewise its JTAG clock (USB-Blaster II): the last
+value set is applied again, else the --jtag-clock default.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ class CableInfo(Protocol):
 class CableManager:
     def __init__(self, state: ServerState, discover: Callable[[], list],
                  opener: Callable[[CableInfo], JtagEngine], prefix: str = "USB",
-                 hw_name: str = "USB-Blaster") -> None:
+                 hw_name: str = "USB-Blaster", clock_hz: int | None = None) -> None:
         self.state = state
         self.discover = discover            # blocking: returns current CableInfos, in order
         self.opener = opener                # blocking: opens + inits one cable
@@ -37,6 +38,8 @@ class CableManager:
         self.ids: dict[str, int] = {}       # location -> chain id, kept after unplug
         self.names: dict[str, int] = {}     # location -> last USB-n index
         self.failed: set[str] = set()       # locations whose open failed (logged once)
+        self.clock_hz = clock_hz            # TCK for cables that can set it (None: theirs)
+        self.clocks: dict[str, int] = {}    # location -> TCK last used, kept after unplug
         self._wake: asyncio.Event | None = None
         self._lock = asyncio.Lock()
 
@@ -96,6 +99,13 @@ class CableManager:
             else:
                 log.debug("still cannot open %s: %s", info, e)
             return
+        cable = engine.cable
+        want = self.clocks.get(loc, self.clock_hz)
+        if want and getattr(cable, "supports_clock", lambda: False)():
+            try:
+                await asyncio.to_thread(cable.set_clock, want)
+            except Exception as e:              # noqa: BLE001
+                log.error("cannot set the JTAG clock of %s: %s", info, e)
         cid, n = self._alloc(loc)
         hw_name = getattr(info, "hw_name", None) or self.hw_name    # per cable if it has one
         chain = HwChain(cid, ChainController(engine), hw_name=hw_name,
@@ -109,5 +119,8 @@ class CableManager:
 
     async def _remove(self, loc: str, why: str) -> None:
         chain, _ = self.live.pop(loc)
+        cable = chain.clock_cable()
+        if cable is not None:
+            self.clocks[loc] = cable.clock_hz
         log.info("cable %s: chain %d [%s] at %s", why, chain.id, chain.port, loc)
         await self.state.remove_chain(chain)

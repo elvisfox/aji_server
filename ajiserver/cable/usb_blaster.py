@@ -25,6 +25,27 @@ which a v1 never needs).  With ``copy_tdo=True`` the cable sends it whenever it
 collects TDO, and also during resync so no stale TDO is left in the adapter.  It
 stalls with ~1.5 KiB of TDO unread (MAX_READ_BUDGET_BLASTER2 keeps clear of that).
 
+TCK on the USB-Blaster II (``set_clock``; measured on hardware, see ANALYSIS 2b).
+Bytes with OE (bit 5) clear are commands, each followed by one argument byte:
+
+* ``0x19 m``: m bit 0 selects the clock of shift blocks and pin bytes, 0 = 24 MHz,
+  1 = 16 MHz.  Bit 4 must be set: with it clear, TDO from the clock generator below
+  read back as all ones.  Other bits made no difference.
+* ``0x18 d``: divider of the clock generator below: 12 MHz / d.
+* ``0x1A n`` / ``0x5A n``: n TCK cycles (1..255) at 12 MHz / d, with TMS and TDI as
+  the last pin byte left them; 0x5A also returns one TDO byte per cycle (bit 0,
+  sampled before the rising edge, like a pin byte's READ).
+
+24 and 16 MHz use the normal byte stream (at 16 MHz each pin-byte cycle gets an
+extra low byte, a conservative choice: pin-byte timing at 16 MHz was not measured).
+Slower clocks (12 MHz / d, d = 1..255: 12 MHz down to 47 kHz) send every TCK through
+0x1A / 0x5A, with a pin byte only where TMS or TDI changes.  A request is rounded down
+to the nearest of these.  Quartus' own server offers only certain fixed values; we
+found no reason to limit it that way (every divider tried passed the stress test), so
+all dividers are deliberately allowed.  Below 16 MHz throughput is bounded by USB (two
+to three command bytes per bit, one TDO byte per bit read), so faster clocks there
+mostly speed up writes.
+
 Read flow control
 -----------------
 Writes are batched, and TDO reads are pipelined: requests are allowed to pile
@@ -58,6 +79,29 @@ OE = 0x20
 READ = 0x40
 SHIFT = 0x80
 COPY_TDO = 0x5F             # USB-Blaster II only: send the TDO collected so far
+B2_MODE = 0x19              # USB-Blaster II: + arg, bit 0: 16 MHz instead of 24 MHz
+B2_MODE_BASE = 0x10         # bit 4, always set: without it the generator's TDO reads as 1s
+B2_DIV = 0x18               # USB-Blaster II: + arg d, clock generator = 12 MHz / d
+B2_CLK = 0x1A               # USB-Blaster II: + arg n, n TCK cycles at 12 MHz / d
+B2_CLK_READ = 0x5A          # same, returning one TDO byte per cycle
+B2_FAST = 24_000_000
+B2_MID = 16_000_000
+B2_GEN = 12_000_000         # clock generator base
+B2_MIN_DIV, B2_MAX_DIV = 1, 255
+B2_SLOW_READ_BUDGET = 768   # through 0x5A the adapter stalls between 896 and 1024
+
+
+def blaster2_clock(hz: int) -> tuple[int, int, int]:
+    """The USB-Blaster II setting for a requested TCK: (actual Hz, 0x19 arg, divider;
+    0 = shift blocks).  The highest supported rate not above the request; below
+    the slowest (47 kHz) the slowest."""
+    if hz >= B2_FAST:
+        return B2_FAST, 0, 0
+    if hz >= B2_MID:
+        return B2_MID, 1, 0
+    d = max(B2_MIN_DIV, -(-B2_GEN // max(hz, 1)))       # ceil
+    d = min(d, B2_MAX_DIV)
+    return B2_GEN // d, 0, d
 
 SHIFT_MAX = 63              # bytes per shift block (6-bit count)
 READ_BUDGET = 192           # TDO bytes allowed in flight; see module docstring
@@ -124,11 +168,35 @@ class UsbBlasterCable:
         self.out = bytearray()
         self.reads = _Reads()
         self.pins = IDLE           # last pin state sent (TCK always low between ops)
+        # USB-Blaster II clock: Hz, 0x19 argument, divider (0 = full-speed byte stream)
+        self.clock_hz, self._mode, self._div = B2_FAST, 0, 0
+        self._slow_cache: dict[tuple[int, int, bool], tuple[bytes, int]] = {}
 
     # ------------------------------------------------------------ lifecycle
     def init(self) -> None:
         self.t.open()
         self._resync()
+        if self.copy_tdo:
+            # 0x19 / 0x18 are adapter state: a previous user may have left another clock.
+            self._apply_clock()
+            self._send()
+
+    def supports_clock(self) -> bool:
+        return self.copy_tdo
+
+    def set_clock(self, hz: int) -> int:
+        """Set TCK (USB-Blaster II only); returns the frequency actually used."""
+        if not self.copy_tdo:
+            raise NotImplementedError("the USB-Blaster (v1) has a fixed TCK")
+        self.flush()
+        self.clock_hz, self._mode, self._div = blaster2_clock(hz)
+        self._apply_clock()
+        self._send()
+        log.info("USB-Blaster II: TCK %s (requested %d Hz)", fmt_hz(self.clock_hz), hz)
+        return self.clock_hz
+
+    def _apply_clock(self) -> None:
+        self.out += bytes([B2_MODE, B2_MODE_BASE | self._mode, B2_DIV, self._div])
 
     def _resync(self) -> None:
         """Bring the CPLD back to a byte boundary we know.  It may be inside a
@@ -143,6 +211,9 @@ class UsbBlasterCable:
         time.sleep(0.01)
         self.t.drain()
         self.pins = IDLE
+        # (The clock setting itself survives: 0x19 / 0x18 are adapter state.  If the
+        # 64 idle bytes completed a half-sent clock command, the next operation
+        # after recovery starts with Test-Logic-Reset, and _discard reapplies it.)
 
     def close(self) -> None:
         try:
@@ -188,30 +259,82 @@ class UsbBlasterCable:
             self._resync()
             time.sleep(0.2)
             self._resync()
+            if self.copy_tdo:
+                self._apply_clock()             # a cut-off command may have eaten it
+                self._send()
         except Exception as e:                  # noqa: BLE001 - e.g. cable unplugged
             log.warning("USB-Blaster resync failed: %s", e)
 
+    def _budget(self) -> int:
+        return min(self.read_budget, B2_SLOW_READ_BUDGET) if self._div else self.read_budget
+
     def _room(self) -> int:
         """TDO bytes that may still be requested before we have to collect."""
-        room = self.read_budget - (self.reads.in_flight - len(self.reads.data))
+        budget = self._budget()
+        room = budget - (self.reads.in_flight - len(self.reads.data))
         if room <= 0:
             self._sync()
-            room = self.read_budget
+            room = budget
         return room
 
     def _bit(self, tms: int, tdi: int, read: bool) -> None:
         """One TCK cycle as two pin bytes: set TMS/TDI with TCK low, then raise TCK
-        (sampling TDO first if asked; TDO changed on the previous falling edge)."""
+        (sampling TDO first if asked; TDO changed on the previous falling edge).
+        Blaster II at 16 MHz: two low bytes.  Below that: pin byte if the pins
+        change, then one cycle from the clock generator."""
         if read:
             self._room()
         p = IDLE | (TMS if tms else 0) | (TDI if tdi else 0)
-        self._emit(p, p | TCK | (READ if read else 0))
+        if self._div:
+            if p != self.pins:
+                self._emit(p)
+            self._emit(B2_CLK_READ if read else B2_CLK, 1)
+        elif self._mode:
+            self._emit(p, p, p | TCK | (READ if read else 0))
+        else:
+            self._emit(p, p | TCK | (READ if read else 0))
         self.pins = p
         if read:
             self.reads.add(1, 1)
 
     def _tck_low(self) -> None:
-        self._emit(self.pins)
+        if not self._div:                       # the clock generator leaves TCK low
+            self._emit(self.pins)
+
+    def _slow_byte(self, pins: int, value: int, read: bool) -> tuple[bytes, int]:
+        """Commands clocking out 8 TDI bits (LSB first) through the clock generator,
+        starting from pin state `pins`: a pin byte where TDI changes, then one
+        0x1A/0x5A per run of equal bits.  Returns (commands, pin state after)."""
+        key = (pins, value, read)
+        hit = self._slow_cache.get(key)
+        if hit is not None:
+            return hit
+        out = bytearray()
+        cmd = B2_CLK_READ if read else B2_CLK
+        i = 0
+        while i < 8:
+            bit = (value >> i) & 1
+            run = 1
+            while i + run < 8 and (value >> (i + run)) & 1 == bit:
+                run += 1
+            p = (pins & ~TDI) | (TDI if bit else 0)
+            if p != pins:
+                out.append(p)
+                pins = p
+            out += bytes([cmd, run])
+            i += run
+        hit = (bytes(out), pins)
+        self._slow_cache[key] = hit
+        return hit
+
+    def _shift_slow(self, payload: bytes, read: bool) -> None:
+        for b in payload:
+            if read and self._room() < 8:
+                self._sync()
+            cmds, self.pins = self._slow_byte(self.pins, b, read)
+            self._emit(*cmds)
+            if read:
+                self.reads.add(8, 1)
 
     def _result(self, read: bool) -> int | None:
         if not read:
@@ -235,7 +358,10 @@ class UsbBlasterCable:
         payload = (tdi & ((1 << (whole * 8)) - 1)).to_bytes(whole, "little")
         if whole:
             self._tck_low()
-        pos = 0
+        pos = whole if self._div else 0
+        if self._div and whole:
+            # TMS must be held: the pin state already carries it (hold).
+            self._shift_slow(payload, read)
         while pos < whole:
             size = min(SHIFT_MAX, whole - pos)
             if read:
@@ -262,3 +388,11 @@ class UsbBlasterCable:
     def sleep_us(self, us: int) -> None:
         self.flush()
         time.sleep(us / 1e6)
+
+
+def fmt_hz(hz: int) -> str:
+    if hz >= 1_000_000 and hz % 1000 == 0 and (hz % 1_000_000 == 0 or hz >= 10_000_000):
+        return f"{hz / 1e6:g} MHz"
+    if hz >= 1_000_000:
+        return f"{hz / 1e6:.3f} MHz"
+    return f"{hz / 1e3:.3g} kHz" if hz >= 1000 else f"{hz} Hz"
