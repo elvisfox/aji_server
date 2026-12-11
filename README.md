@@ -39,6 +39,7 @@ python -m ajiserver --port 13090 --password X -v    # side by side with Quartus'
 jtagconfig --addserver 127.0.0.1:13090 X            # ...and register it with Quartus
 python -m ajiserver --cable sim --port 13090 -v     # no hardware: simulated Blaster + chain
 python -m ajiserver --cable sim --sim-chain 0x02d020dd --sim-chain 0x02b140dd   # two of them
+python -m ajiserver --cable sim --sim-blaster2      # simulated USB-BlasterII (settable clock)
 python tools/aji_client.py 127.0.0.1:13090          # jtagconfig-like probe
 python tools/reconfig.py 127.0.0.1:13090            # PULSE_NCONFIG: reboot the FPGA from flash
 python tools/hwtest.py [--blaster SEL]  # USB-Blaster read-path stress test (server stopped)

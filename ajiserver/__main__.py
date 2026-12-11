@@ -28,11 +28,21 @@ def _engine(transport, budget: int, copy_tdo: bool = False) -> JtagEngine:
 
 
 def build_sim_chains(args: argparse.Namespace) -> list[HwChain]:
+    """Simulated cables: USB-Blasters, or USB-Blaster IIs with --sim-blaster2 (same
+    byte stream plus 0x5F and the clock commands, settable JtagClock)."""
     from .cable.sim import SimBlasterTransport, make_sim_chain
-    return [HwChain(i, ChainController(_engine(SimBlasterTransport(make_sim_chain(spec)),
-                                               args.read_budget or READ_BUDGET)),
-                    hw_name="USB-Blaster", port=f"SIM-{i - 1}")
-            for i, spec in enumerate(args.sim_chain or [DEFAULT_SIM_CHAIN], 1)]
+    b2 = args.sim_blaster2
+    budget = args.read_budget or (READ_BUDGET_BLASTER2 if b2 else READ_BUDGET)
+    chains = []
+    for i, spec in enumerate(args.sim_chain or [DEFAULT_SIM_CHAIN], 1):
+        engine = _engine(SimBlasterTransport(make_sim_chain(spec), blaster2=b2), budget,
+                         copy_tdo=b2)
+        if b2 and args.jtag_clock:
+            engine.cable.set_clock(args.jtag_clock)
+        chains.append(HwChain(i, ChainController(engine),
+                              hw_name="USB-BlasterII" if b2 else "USB-Blaster",
+                              port=f"SIM-{i - 1}"))
+    return chains
 
 
 def find_cables() -> list:
@@ -172,6 +182,8 @@ def main() -> None:
                    help="speculative read look-ahead: run the predicted next read early "
                         "(e.g. a flash read-out). A wrong guess runs one extra scan on the "
                         "hardware. Off by default")
+    p.add_argument("--sim-blaster2", action="store_true",
+                   help="with --cable sim: simulate USB-Blaster IIs (named USB-BlasterII)")
     p.add_argument("--sim-chain", action="append", metavar="SPEC",
                    help="simulated TAPs, position 0 (nearest TDO) first; repeat for "
                         f"several simulated cables (default {DEFAULT_SIM_CHAIN})")

@@ -6,6 +6,7 @@ import asyncio
 import random
 import sys
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,6 +152,46 @@ def test_jtagclock_parameter():
         assert setp(c, 1_000_000)                                # write accepted ...
         assert getp(c) == 6_000_000                              # ... read back: still 6 MHz
         c.s.close()
+    finally:
+        st.stop()
+
+
+def test_tck_override():
+    """Quartus programs fuses (e.g. a non-volatile key) with Set_TCK_Frequency_KHz =
+    100 and Set_TCK_Frequency_Control = 1, then Control = 0.  The override applies to
+    the cable, ends with Control = 0 or when its client goes away, and a JtagClock set
+    meanwhile takes effect afterwards."""
+    def setp(c, name, v):
+        assert c.transact([(Cmd.SET_PARAMETER, [("i", 1), ("s", name), ("i", v)])],
+                          check=False)
+
+    def getp(c):
+        return c.transact([(Cmd.GET_PARAMETER, [("i", 1), ("s", "JtagClock")])])[0].int()
+
+    st = ServerThread(blaster2=True)
+    try:
+        t = st.ctrl.e.cable.t
+        c = AjiClient("127.0.0.1", st.port, timeout=5)
+        setp(c, "Set_TCK_Frequency_KHz", 100)
+        assert t.div == 0                                   # not yet: Control is 0
+        setp(c, "Set_TCK_Frequency_Control", 1)
+        assert t.div == 120 and getp(c) == 100_000
+        c.lock_chain(1)
+        _, _, devs = c.read_chain(1, scan=True)             # works at 100 kHz
+        assert [d["idcode"] for d in devs] == [FPGA, HPS]
+        c.unlock_chain(1)
+        setp(c, "JtagClock", 6_000_000)                     # deferred until the end
+        assert t.div == 120
+        setp(c, "Set_TCK_Frequency_Control", 0)
+        assert t.div == 2 and getp(c) == 6_000_000
+        setp(c, "Set_TCK_Frequency_Control", 1)             # again, then drop the client
+        assert t.div == 120
+        c.s.close()
+        for _ in range(100):
+            if t.div == 2:
+                break
+            time.sleep(0.02)
+        assert t.div == 2                                   # restored on disconnect
     finally:
         st.stop()
 

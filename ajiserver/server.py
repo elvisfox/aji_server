@@ -105,6 +105,9 @@ class HwChain:
         self.cond = asyncio.Condition()
         self.tag = 0                        # 0 = never scanned
         self.params: dict[str, int] = {"JtagClock": FIXED_TCK}
+        # Temporary TCK set by a client through Set_TCK_Frequency_KHz/_Control (Quartus:
+        # 100 kHz while it programs fuses).  (owner session, Hz to go back to)
+        self.tck_override: tuple[object, int] | None = None
         self.dead = False                   # cable removed (hot-unplug)
         self.seq = 0                        # runs started (speculation checks it)
         self.on_error = None                # called after a hardware error (hot-plug check)
@@ -134,6 +137,33 @@ class HwChain:
                 log.warning("chain %d [%s]: recovery failed: %s", self.id, self.port, e2)
                 log.debug("recovery failure details", exc_info=True)
             raise ChainError(Err.BAD_HARDWARE, str(e)) from e
+
+    async def set_jtag_clock(self, hz: int) -> int:
+        """JtagClock: the cable's normal TCK.  While a TCK override is on, it is
+        applied when the override ends.  Returns the frequency the cable will use."""
+        cable = self.clock_cable()
+        if self.tck_override is not None:
+            from .cable.usb_blaster import blaster2_clock
+            self.tck_override = (self.tck_override[0], hz)
+            return blaster2_clock(hz)[0]
+        return await self.run(cable.set_clock, hz)
+
+    async def tck_override_on(self, session: object, khz: int) -> int:
+        cable = self.clock_cable()
+        base = self.tck_override[1] if self.tck_override else cable.clock_hz
+        self.tck_override = (session, base)
+        hz = await self.run(cable.set_clock, khz * 1000)
+        log.info("chain %d [%s]: TCK override %d kHz -> %d Hz (normal %d Hz)",
+                 self.id, self.port, khz, hz, base)
+        return hz
+
+    async def tck_override_off(self) -> None:
+        if self.tck_override is None:
+            return
+        _, base = self.tck_override
+        self.tck_override = None
+        hz = await self.run(self.clock_cable().set_clock, base)
+        log.info("chain %d [%s]: TCK override off, back to %d Hz", self.id, self.port, hz)
 
     def clock_cable(self):
         """The cable if its TCK can be set (USB-Blaster II), else None."""
@@ -483,6 +513,14 @@ class Session:
             await op.chain.release(op)
             del self.state.opens[op.id]
         for chain in list(self.state.chains.values()):
+            if chain.tck_override is not None and chain.tck_override[0] is self:
+                log.warning("chain %d [%s]: client left a TCK override on; ending it",
+                            chain.id, chain.port)
+                chain.params["Set_TCK_Frequency_Control"] = 0
+                try:
+                    await chain.tck_override_off()
+                except Exception:                   # noqa: BLE001 - cable may be gone
+                    log.exception("restoring TCK")
             await chain.release(self)
 
     # ------------------------------------------------------------ lookups
@@ -674,8 +712,23 @@ class Session:
             # GET_PARAMETER then reports the frequency actually used.
             if value <= 0:
                 return Err.INVALID_PARAMETER
-            chain.params[name] = await chain.run(chain.clock_cable().set_clock, value)
+            chain.params[name] = await chain.set_jtag_clock(value)
             log.info("SET_PARAMETER JtagClock = %d -> %d Hz", value, chain.params[name])
+            return Err.NO_ERROR
+        if name in ("Set_TCK_Frequency_KHz", "Set_TCK_Frequency_Control") \
+                and chain.clock_cable() is not None:
+            # Quartus' programmer sets KHz = 100 and Control = 1 before programming
+            # fuses (e.g. a non-volatile key), and Control = 0 afterwards.
+            if name == "Set_TCK_Frequency_KHz" and value <= 0:
+                return Err.INVALID_PARAMETER
+            chain.params[name] = value
+            khz = chain.params.get("Set_TCK_Frequency_KHz")
+            control = chain.params.get("Set_TCK_Frequency_Control", 0)
+            log.info("SET_PARAMETER %s = %d", name, value)
+            if control and khz:
+                await chain.tck_override_on(self, khz)
+            elif not control:
+                await chain.tck_override_off()
             return Err.NO_ERROR
         if name == "JtagClock":
             # USB-Blaster (v1): fixed TCK.  Accept the write, keep reporting the real

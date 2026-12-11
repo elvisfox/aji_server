@@ -692,6 +692,27 @@ Findings:
 
 ---
 
+### Non-volatile key programming on a simulated 5CEFA9 (Quartus 25.1, 2026-12-11)
+
+No hardware: `--cable sim --sim-blaster2 --sim-chain 0x02b140dd --device-table
+examples/device_table.tsv`, which presents a USB-BlasterII with a 5CEFA9 on it. A dummy key
+file (two lines, `key1 <64 hex digits>` and `key2 ...`) was turned into an `.ekp` with
+`quartus_cpf -e -k test.key:key1:key2 blinky.sof test.ekp`, then:
+`quartus_pgm -c "USB-BlasterII on 127.0.0.1:13091 [SIM-0]" -m JTAG -k -o "P;test.ekp@1"`.
+
+* **No AJI command is missing.** The only unknowns are the usual `0x88` and
+  `GET_PARAMETER KernelUpdateRequired`.
+* **Clock:** Quartus does not use `JtagClock` here. Before the key sequence it sets
+  `Set_TCK_Frequency_KHz = 100` and `Set_TCK_Frequency_Control = 1`; afterwards it sets
+  `Set_TCK_Frequency_Control = 0`. These were stored without being applied (so the fuse
+  sequence ran at 24 MHz). They are now a TCK override on clock-capable cables: on with
+  Control = 1, off with Control = 0 or when the client disconnects. A `JtagClock` set
+  meanwhile applies once the override ends. The whole sequence (IR 0x13, 0x006, 0x001, 0x00D,
+  0x029, 0x317, 0x310, ...) now runs at 100 kHz.
+* **Result:** "Verification failed". The simulated TAP knows only IDCODE, BYPASS and USER
+  registers, so the key registers read back zeros. Getting past this needs real hardware
+  (or a model of the device's key registers).
+
 ## 5. Risks and open items (in priority order)
 
 1. **Newer Quartus clients:** libaji_client is v13 (Quartus 17.0). The server advertises 13
@@ -723,4 +744,7 @@ Findings:
    accepted and ignored, and reads always return 6 MHz. Intel's jtagserver 25.1 answers
    `GET_PARAMETER JtagClock` on a USB-Blaster with an error instead (`jtagconfig --debug`
    then prints no clock line). The GUI and the tools work either way.
-9. ANY_SEQUENCE is fully bit-banged. Long TMS=0 runs could use byte-shift.
+9. Non-volatile key programming (5CEFA9, simulated) issues every command we
+   implement and now gets its 100 kHz TCK (see 4b). It is not verified on real
+   silicon, and it can't be: the key fuses are one-time programmable.
+10. ANY_SEQUENCE is fully bit-banged. Long TMS=0 runs could use byte-shift.
