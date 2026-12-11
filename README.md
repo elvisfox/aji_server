@@ -123,6 +123,32 @@ Don't commit or redistribute the file (`device_table.tsv` is in `.gitignore`).
 - `tools/`: test client, hardware utilities, `dump_devices.py`.
 - `examples/device_table.tsv`: example `--device-table` file.
 
+## Engineering approach
+
+This project is built by observing behaviour, not by reverse engineering vendor software.
+
+- **No reverse engineering of vendor binaries.** We don't disassemble, decompile or patch
+  Quartus, its JTAG server, drivers or adapter firmware. We don't copy vendor code or data:
+  the device table, for example, comes from the user's own installation and is not shipped.
+- **Open sources are read for requirements, then the code is written independently.**
+  See References. Nothing is translated from them, and the project stays BSD-licensed.
+- **Observation drives the work.** Behaviour is learned in three ways, and each finding is
+  checked before the code relies on it:
+  1. *The official client against our server*, on a real or a simulated cable. The server
+     logs every command and parameter it receives, so whatever Quartus asks for and we
+     don't handle yet shows up in the log. Examples: `0xC6`/`0xC8`, the `Captured*` parameters,
+     and `Set_TCK_Frequency_*` for fuse programming.
+  2. *Our client against the official server*, to compare its answers with ours
+     (`tools/aji_client.py`, `tools/dump_devices.py`). Example: what `jtagconfig` reads back after setting a clock.
+  3. *Our own code driving real hardware*, with or without a client attached, and measuring
+     what happens. Examples: the USB-Blaster read limits, and the USB-Blaster II commands and
+     clock rates (measured by timing long shifts and checking IDCODE reads and loopback).
+- **Evidence is written down.** `docs/ANALYSIS.md` records each finding, how it was observed,
+  and what was verified on which hardware. The simulator models only behaviour we have
+  observed, and the tests run against it.
+- **Irreversible operations are tried in simulation only.** Non-volatile key (fuse)
+  programming, for example, was exercised against a simulated device.
+
 ## References
 
 These projects were studied to build this server. They are included as git submodules
