@@ -1,10 +1,12 @@
-# AJI server for USB-Blaster (v1 and II): protocol analysis and glue design
+# AJI server for USB-Blaster (v1 and II) and Arrow USB Blaster: protocol analysis and glue design
 
 Sources analysed (cloned under `ref/`):
 
 * `ref/libaji_client`: intel/libaji_client, the open-source client side of
   Quartus' JTAG Server protocol. Intel no longer maintains it; it implements protocol v13.
 * `ref/openocd/src/jtag/drivers/usb_blaster/`: OpenOCD's USB-Blaster driver.
+* FTDI application note AN_108 (MPSSE command set), for the Arrow USB Blaster (2c).
+  OpenOCD has no configuration for this cable; its pin use was observed (2c).
 
 ```
  Quartus / jtagconfig / libaji_client
@@ -14,8 +16,9 @@ Sources analysed (cloned under `ref/`):
  ajiserver.server    sessions, locks, opens, command handlers   ◄── glue
  ajiserver.chain     per-TAP ops → whole-chain scans (BYPASS padding, IR restore)
  ajiserver.jtag      TAP state machine + engine (cable-agnostic)
- ajiserver.cable     USB-Blaster byte encoder → FT245 (v1) or FX2 (II) over pyusb
-                     (or simulated Blaster + virtual JTAG chain for tests)
+ ajiserver.cable     USB-Blaster byte encoder → FT245 (v1) or FX2 (II) over pyusb;
+                     MPSSE encoder → FT2232H (Arrow) over pyusb or FTDI's D2XX (ftd2xx)
+                     (or simulated Blaster / MPSSE + virtual JTAG chain for tests)
 ```
 
 ---
@@ -235,6 +238,84 @@ bytes per bit), not by TCK. Quartus 25.1 through the server: `jtagconfig --setpa
 --getparam` (10M → 6M before 12M was enabled, 1M, 100k, 24M); SOF at 6M and 1M (6.5 s for
 the 10CL025's ~5.6 Mbit, as expected at 1 MHz); hub nodes at 100k; SignalTap at 1M;
 System Console ISSP at 400k.
+
+---
+
+## 2c. Arrow USB Blaster (FT2232H MPSSE; observed on hardware, CYC1000, 2026-12-11)
+
+The cable on Arrow's CYC1000 (and, by the same name, MAX1000) boards is an FT2232H
+(VID:PID 0403:6010, product `Arrow USB Blaster`, serial `AR` + 6 characters). It is a
+plain FTDI MPSSE adapter, with no CPLD and no Altera protocol. Arrow's own software is a
+Quartus JTAG server plugin; it was not installed on the test machine, so nothing below
+comes from it.
+
+* **Channels.** Channel A (`Arrow USB Blaster A`) is JTAG. Channel B is the board's UART
+  (a COM port on Windows) and is left alone.
+* **Two backends.** The cable is reached either through FTDI's D2XX library (this bullet
+  and the next ones) or through libusb, like the Blasters (the "libusb" bullet below).
+  Discovery picks one per cable by the driver it is bound to; the MPSSE encoder is the
+  same for both. Both were tested on hardware (4c).
+* **Driver (D2XX backend).** Windows binds FTDI's own driver (FTDIBUS), which is what
+  Arrow's software uses. We use the same driver through FTDI's D2XX library (`ftd2xx` package), so there is
+  no Zadig step, and Arrow's software works again once our server releases the cable.
+  pyusb still enumerates the device (VID/PID, bus, ports), but can't read its strings or
+  open it. Discovery therefore asks pyusb whether any VID 0x0403 device is present, and
+  only then imports `ftd2xx` and lists channels whose description is `Arrow USB Blaster A`.
+* **D2XX listing.** A channel opened by *another* process is listed with empty serial,
+  description and location (seen for a Digilent cable's channel B). Our own open handle
+  doesn't hide the device. A cable held by Arrow's software is therefore not found until
+  it is freed. Location ids are per USB port (`0x181` for channel A, `0x182` for B
+  here); we use `ftdi-<id>` as the cable's location. D2XX has no USB address, so a replug
+  between two hot-plug polls is not seen; the stale handle then fails and the cable's
+  recovery reopens it by location. One operation fails on the way, and the chain is not
+  removed and re-added as it is for the Blasters (see 4c and item 11 in section 5).
+* **Pins** (MPSSE low byte, read with all pins as inputs before driving anything):
+  ADBUS0 (TCK) reads 0, everything else 1, so TCK is pulled down and the others pulled
+  up. Driving only ADBUS0 TCK, ADBUS1 TDI and ADBUS3 TMS, with ADBUS2 as TDO input, read
+  IDCODE 0x020F30DD (10CL025) on the first try. No output enable is needed.
+  ADBUS4..7 and the high byte stay inputs.
+* **Clock.** TCK = 60 MHz / (2 (1 + d)) with the divide-by-5 off: 30, 15, 10, 7.5, 6 MHz
+  ... down to 458 Hz. `tools/hwtest.py --budgets 1024,8192,32768 --bits 262144 --clocks
+  30M,15M,10M,7.5M,6M,1M,100k`: all OK, reads at 26.0, 13.9, 9.5, 7.2, 5.8, 0.99,
+  0.10 Mbit/s (budget 32768; 8192 is within 1-2%), i.e. bounded by TCK, not USB.
+  30 MHz passed on this board, but the default stays at a conservative 6 MHz (as on a
+  USB-Blaster); clients can set it per cable.
+* **Read pipelining.** The chip holds 4 KiB towards the host, but D2XX reads continuously
+  into its own buffer (64 KiB with `FT_SetUSBParameters`). A read budget of 32768 never
+  stalled. The default is 8192.
+* **libusb backend (WinUSB instead of D2XX)** (2026-12-12). Interface 0 was bound to WinUSB with
+  Zadig; interface 1 (the UART) stayed on FTDI's driver and kept its COM port.
+  * **Zadig side effect:** its driver package matches the hardware id
+    `VID_0403&PID_6010&MI_00`, so Windows also moved another FT2232H on the same PC (a
+    Digilent cable) to WinUSB. It had to be switched back by hand in Device Manager
+    ("USB Serial Converter A").
+  * **Transport:** the USB-Blaster's raw FTDI transport (`FtdiUsbTransport`), extended
+    for this: packet size from the IN endpoint (512 here, 64 on the FT245BM), MPSSE bit
+    mode and its reset, the interface as a parameter, and detaching a kernel driver
+    (`ftdi_sio` on Linux, not tried).
+  * **Read pipelining:** here nothing reads while we write, so TDO waiting in the chip
+    stalls it and our OUT write times out. `hwtest.py --bits 65536 --rounds 20` at 6 and
+    30 MHz: 7680 bytes in flight passed, 8192 stalled (USB write timeout; the next run was
+    clean, so recovery works). The default is 3072: reads within 1% (6 MHz) and 3%
+    (30 MHz) of the best, 5.7 and 23.9 Mbit/s.
+  * **Discovery:** pyusb can read the strings of a device it can open, so the cable is
+    found by its product string and gets a USB location (`4-8`) and address, like the
+    Blasters; a replug changes the address, so item 11 in section 5 doesn't apply.
+    But on Windows, once our server holds the cable, its strings can't be read through a
+    second handle: hot-plug then saw the cable as unplugged about once a second
+    (unplugged, added, unplugged...), and every Quartus operation failed. Discovery now
+    keeps a device whose strings can't be read as the cable seen before when location and
+    address are the same (same enumeration).
+
+**Our implementation** (`cable/mpsse.py`, `cable/arrow.py`): byte shifts with
+`0x19`/`0x39`, the 1..7 remaining bits with `0x1B`/`0x3B`, and the last bit of a scan
+(TMS=1) with `0x4B`/`0x6B`. ANY_SEQUENCE uses `0x4B`/`0x6B` in runs of up to 7 bits with
+constant TDI. Bit reads come back top-aligned (`byte >> (8 - n)`). After a failed transfer
+the MPSSE may be waiting for the rest of a command. Recovery resets it (bit mode 0, then
+MPSSE), purges, checks the bad-command echo (`AA` → `FA AA`), and sets the clock and pins
+again; if that fails, it reopens the device. On close the JTAG pins go back to inputs.
+The hardware name is `Arrow-USB-Blaster`, taken from Arrow's documentation for its
+plugin and not verified against it.
 
 ---
 
@@ -713,6 +794,40 @@ file (two lines, `key1 <64 hex digits>` and `key2 ...`) was turned into an `.ekp
   registers, so the key registers read back zeros. Getting past this needs real hardware
   (or a model of the device's key registers).
 
+## 4c. Hardware results: Arrow USB Blaster (Quartus 25.1std, CYC1000, 10CL025YU256C8G, 2026-12-11)
+
+Server on Windows, `--port 13090 --password X -v`, with Intel's JTAG Server service running
+(it doesn't touch FTDI cables without Arrow's plugin). Test design: `probe.v`, a design
+with **no outputs**, so it is safe whatever the board wiring. Its only pin is PIN_M2 as
+the clock input, and an ISSP instance `CNT` reports a 64-bit cycle counter (local only,
+not in the repository).
+
+| Operation | Result | Time |
+|---|---|---|
+| `jtagconfig -n` | `Arrow-USB-Blaster on 127.0.0.1:13090 [USB-0]`, 10CL025, after the SOF: `Source/Probe #0` | <1 s |
+| SOF load (`quartus_pgm`) | OK at 6 MHz and at 30 MHz | whole `quartus_pgm` run 1.7 s / 0.9 s |
+| System Console `issp`: instance info, probe twice 1 s apart, write and read back the source | OK: 12.002 MHz counted (so PIN_M2 is the 12 MHz oscillator), `0xCAFEF00D` read back | |
+| `jtagconfig --setparam 1 JtagClock` 16M / 30M / 6M, `--getparam` | 15M / 30M / 6M | |
+| Flash examine (`ei`, as EPCQ16) | OK. Silicon ID 0x14; Quartus accepts it only as EPCQ16 / EPCS16, rejects EPCQ32/64/128 and EPCS64/128 (the board has 16 Mbit). Payload identical at 6 MHz, at 15 MHz and as EPCS16 | ~9 s for 2 MiB |
+| JIC `pvi` (SFL: erase, program, CRC verify) of the probe design | OK | ~15 s |
+| `reconfig.py`, then `jtagconfig -n` and System Console | design from flash: hub node listed, counter restarted, 12.003 MHz | |
+| Restore of the original image (`pvi`), examine again | OK, identical to the backup; `reconfig.py` booted it | |
+
+No hardware errors or resyncs in the server log for the whole session.
+
+Over libusb instead of D2XX (2026-12-12, after binding interface 0 to WinUSB):
+`jtagconfig -n`, SOF load, System Console (counter 11.998 MHz, source write/read back),
+and a flash examine (~10 s) identical to the backup taken through D2XX.
+
+Hot-plug (D2XX, same session as the table above, server running):
+
+| Case | Result |
+|---|---|
+| Unplug, wait, plug into the same port | OK, like a Blaster: `cable unplugged`, then `cable added` as chain 1 / `USB-0` again; `jtagconfig -n` works |
+| Replug faster than the poll (1 s), forced with D2XX `cyclePort` on the open handle (server stopped, cable driven by a script) | **One operation fails**: the next scan raised `IO_ERROR`, which through the server is `BAD_HARDWARE` for that client. Recovery then saw the MPSSE reset fail, reopened the cable at `ftdi-181`, and the following scan worked |
+
+---
+
 ## 5. Risks and open items (in priority order)
 
 1. **Newer Quartus clients:** libaji_client is v13 (Quartus 17.0). The server advertises 13
@@ -737,14 +852,27 @@ file (two lines, `key1 <64 hex digits>` and `key2 ...`) was turned into an `.ekp
 7. Multiple cables and hot-plug work (see 4a). Not implemented: `ADD/REMOVE_HARDWARE`
    (clients adding cables by hand) and `WATCH_DATA`.
    A board swapped or power-cycled behind a cable is picked up by the next autoscan.
-8. **`JtagClock`:** a USB-Blaster II applies it (see 2b; `--jtag-clock` for the start-up
-   value, kept per USB socket across replugs). The `SET_PARAMETER` reply carries only a
+8. **`JtagClock`:** a USB-Blaster II and an Arrow USB Blaster apply it (see 2b, 2c;
+   `--jtag-clock` for the start-up value, kept per USB socket across replugs). The `SET_PARAMETER` reply carries only a
    status, so a client learns the rounded value by reading it back with `GET_PARAMETER`
    (as `jtagconfig --getparam` does). On a USB-Blaster (v1), whose TCK is fixed, a write is
-   accepted and ignored, and reads always return 6 MHz. Intel's jtagserver 25.1 answers
+   accepted and ignored, and reads always return 6 MHz (its `set_clock` keeps the fixed
+   clock, so the server treats every cable alike; the same goes for a TCK override). Intel's jtagserver 25.1 answers
    `GET_PARAMETER JtagClock` on a USB-Blaster with an error instead (`jtagconfig --debug`
    then prints no clock line). The GUI and the tools work either way.
 9. Non-volatile key programming (5CEFA9, simulated) issues every command we
    implement and now gets its 100 kHz TCK (see 4b). It is not verified on real
    silicon, and it can't be: the key fuses are one-time programmable.
 10. ANY_SEQUENCE is fully bit-banged. Long TMS=0 runs could use byte-shift.
+11. **Arrow USB Blaster on D2XX replugged between two hot-plug polls** (see 2c, 4c; over
+    libusb the USB address changes and the replug is seen). D2XX gives no USB address, so the hot-plug scan can't tell a quick replug from a cable that stayed.
+    The consequences:
+    * one operation fails with `BAD_HARDWARE` (the first after the replug), before
+      recovery reopens the cable;
+    * the chain is kept, not removed and re-added. Clients' opens and locks survive,
+      although the board may have been reset or swapped for another one in the same port.
+      For a Blaster they are dropped (`INVALID_OPEN_ID`), so clients start over;
+    * the hardware list doesn't change, so a client that polls it sees nothing.
+    Possible fixes: take the USB address from pyusb, which still enumerates the device
+    under FTDI's driver, matched to D2XX by port; or have the cable report a reopen so
+    that hot-plug removes and re-adds the chain, as for a replug.
